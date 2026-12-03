@@ -98,6 +98,26 @@ extern CorLdErrorFunction corLdErrorGet(void);
 
 // -----------------------------------------------------------------------------
 //
+// invalid - an @context member JSON-LD 1.1 does not allow (§ 9.15): 400, and NULL for the caller to return
+//
+static CorLdContext* invalid(const char* name, const char* what)
+{
+  CorLdErrorFunction errorFn = corLdErrorGet();
+
+  if (errorFn != NULL)
+  {
+    char detail[512];
+    snprintf(detail, sizeof(detail), "@context member '%s': %s (JSON-LD 1.1 § 9.15)", name, what);
+    errorFn(400, "Invalid @context", detail);
+  }
+
+  return NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corLdContextFromObject -
 //
 CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const char* url)
@@ -151,25 +171,36 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
     }
 
     //
-    // Skip @version and @protected
-    //
-    if ((strcmp(memberP->name, "@version") == 0) || (strcmp(memberP->name, "@protected") == 0))
-    {
-      memberP = memberP->next;
-      continue;
-    }
-
-    //
-    // @vocab - store the value
+    // @vocab - store the value; null (JSON-LD 1.1 § 9.15) leaves it unset
     //
     if (strcmp(memberP->name, "@vocab") == 0)
     {
       if (memberP->type == CorString)
         contextP->vocab = corAllocStrdup(kaP, memberP->value.s);
+      else if (memberP->type != CorNull)
+        return invalid(memberP->name, "@vocab must be an IRI, a term, a compact IRI or null");
 
       memberP = memberP->next;
       continue;
     }
+
+    //
+    // Every other keyword (@base, @language, @direction, @propagate, @type, @version, @protected) is a
+    // setting of the context, not a term - and nothing coraine uses: skipped, null or not. A name that only
+    // looks like a keyword is not a term either (JSON-LD 1.1 API § 4.2.2, step 5: ignored).
+    //
+    if (memberP->name[0] == '@')
+    {
+      memberP = memberP->next;
+      continue;
+    }
+
+    //
+    // A term definition is a string, null, or an expanded term definition (an object) - § 9.15.
+    // Anything else is an invalid term definition.
+    //
+    if ((memberP->type != CorString) && (memberP->type != CorNull) && (memberP->type != CorObject))
+      return invalid(memberP->name, "a term definition must be an IRI, a compact IRI, a term, null or an object");
 
     CorLdItem* itemP = (CorLdItem*) corAlloc(kaP, sizeof(CorLdItem));
 
@@ -189,6 +220,14 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
       // Simple mapping: "temperature": "https://..."
       //
       itemP->id = corAllocStrdup(kaP, memberP->value.s);
+    }
+    else if (memberP->type == CorNull)
+    {
+      //
+      // "temperature": null - the term decoupled from any IRI (JSON-LD 1.1 API § 4.2.2: a null value is
+      // { "@id": null }). It stays in the context with id NULL: found by a lookup, so it neither falls back
+      // on @vocab nor keeps an earlier context's definition, and expanded to nothing (corLdExpand).
+      //
     }
     else if (memberP->type == CorObject)
     {
@@ -219,13 +258,19 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
       CorNode* typeNodeP     = corTreeLookup(memberP, "@type");
       CorNode* containerNodeP = corTreeLookup(memberP, "@container");
 
-      if (idNodeP != NULL && idNodeP->type == CorString)
+      if ((idNodeP != NULL) && (idNodeP->type == CorString))
         itemP->id = corAllocStrdup(kaP, idNodeP->value.s);
+      else if ((idNodeP != NULL) && (idNodeP->type == CorNull))
+        itemP->id = NULL;                                 // decoupled, as "term": null
+      else if (idNodeP != NULL)
+        return invalid(memberP->name, "@id must be an IRI, a compact IRI, a term, a keyword or null");
       else
         itemP->id = corAllocStrdup(kaP, memberP->name);
 
-      if (typeNodeP != NULL && typeNodeP->type == CorString)
+      if ((typeNodeP != NULL) && (typeNodeP->type == CorString))
         itemP->type = corAllocStrdup(kaP, typeNodeP->value.s);
+      else if ((typeNodeP != NULL) && (typeNodeP->type != CorNull))  // null: no type coercion
+        return invalid(memberP->name, "@type must be an IRI, a compact IRI, a term, a keyword or null");
 
       // Parse @container into the enum once here — checked on every term
       // lookup during expand/compact, so strcmp would be wasteful.
@@ -242,10 +287,6 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
         else if (strcmp(c, "@graph")    == 0)  itemP->container = CorLdContainerGraph;
         else                                   itemP->container = CorLdContainerOther;
       }
-    }
-    else
-    {
-      itemP->id = corAllocStrdup(kaP, memberP->name);
     }
 
     corHashItemAdd(contextP->nameHT, itemP->name, itemP);
@@ -345,6 +386,15 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
 
     for (CorNode* childP = contextNode->value.head; childP != NULL; childP = childP->next)
     {
+      //
+      // null clears the active context (JSON-LD 1.1 § 4.1.9): the contexts before it no longer apply
+      //
+      if (childP->type == CorNull)
+      {
+        ix = 0;
+        continue;
+      }
+
       contextP->contextV[ix] = corLdContextFromTree(childP, kaP, baseUrl);
 
       //
@@ -359,7 +409,22 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
       ix += 1;
     }
 
+    contextP->contexts = ix;
     return contextP;
+  }
+
+  //
+  // "@context": null - no user context: an empty one, so the caller does not take it for one that cannot
+  // be resolved
+  //
+  if (contextNode->type == CorNull)
+  {
+    CorNode empty;
+
+    memset(&empty, 0, sizeof(empty));
+    empty.type = CorObject;
+
+    return corLdContextFromObject(&empty, kaP, NULL);
   }
 
   return NULL;

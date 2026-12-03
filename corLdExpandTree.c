@@ -260,8 +260,12 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
 
   CorLdKeywordCheck keywordCheckP = corLdGetKeywordCheck();
 
-  for (CorNode* childP = objectP->value.head; childP != NULL; childP = childP->next)
+  CorNode* nextP;
+
+  for (CorNode* childP = objectP->value.head; childP != NULL; childP = nextP)
   {
+    nextP = childP->next;                              // childP may be removed (a decoupled term)
+
     if (childP->name == NULL)
       continue;
 
@@ -318,6 +322,16 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
     // onto the node, so the broker tells structural members from sub-attributes
     // (and which value-key) with a bit test rather than a strcmp chain. Core
     // terms reached via prefix-expansion carry no item — flag them core-term.
+    //
+    // A term the user @context decoupled from any IRI ("t": null, "t": {"@id": null}) expands to nothing,
+    // and its member is dropped - JSON-LD 1.1 API § 5.1.2 (Expansion), step 13.3
+    //
+    if ((termItemP != NULL) && (termItemP->id == NULL) && (coreContext == false))
+    {
+      corTreeChildRemove(objectP, childP);
+      continue;
+    }
+
     if (termItemP != NULL)
     {
       childP->flags  |= termItemP->flags;
@@ -518,22 +532,40 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
       // (Its KJF_* bits are already copied from the context item above — "type"
       // is a normal core item ("type":"@type") like any other @type alias.)
       //
+      //
+      // A type the user @context decoupled expands to nothing and is dropped, as a member is (JSON-LD
+      // 1.1 API § 5.1.2, step 13.4.4.4) - an entity left without a type is then refused by its validation
+      //
+      CorLdItem* typeItemP;
+
       if (childP->type == CorString)
       {
-        char* expandedValue = corLdExpand(contextP, childP->value.s, kaP, NULL, NULL);
+        char* expandedValue = corLdExpand(contextP, childP->value.s, kaP, &typeItemP, NULL);
+
+        if ((typeItemP != NULL) && (typeItemP->id == NULL))
+        {
+          corTreeChildRemove(objectP, childP);
+          continue;
+        }
 
         if (expandedValue != NULL)
           childP->value.s = expandedValue;
       }
       else if (childP->type == CorArray)
       {
-        for (CorNode* elemP = childP->value.head; elemP != NULL; elemP = elemP->next)
+        CorNode* nextElemP;
+
+        for (CorNode* elemP = childP->value.head; elemP != NULL; elemP = nextElemP)
         {
+          nextElemP = elemP->next;
+
           if (elemP->type == CorString)
           {
-            char* expandedValue = corLdExpand(contextP, elemP->value.s, kaP, NULL, NULL);
+            char* expandedValue = corLdExpand(contextP, elemP->value.s, kaP, &typeItemP, NULL);
 
-            if (expandedValue != NULL)
+            if ((typeItemP != NULL) && (typeItemP->id == NULL))
+              corTreeChildRemove(childP, elemP);
+            else if (expandedValue != NULL)
               elemP->value.s = expandedValue;
           }
         }

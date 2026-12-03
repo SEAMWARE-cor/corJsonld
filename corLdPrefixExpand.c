@@ -85,7 +85,7 @@ char* corLdPrefixExpand(CorLdContext* contextP, const char* name, CorAlloc* kaP)
     prefixItemP = (CorLdItem*) corHashItemLookup(contextP->nameHT, prefix);
   }
 
-  if (prefixItemP == NULL)
+  if ((prefixItemP == NULL) || (prefixItemP->id == NULL))   // a decoupled term is no prefix
     return NULL;
 
   //

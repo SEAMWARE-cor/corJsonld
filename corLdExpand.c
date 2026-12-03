@@ -361,13 +361,18 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
   // Step 5: Lookup in the user context (reverse-iterated by
   // contextItemLookup for arrays). Only reached when core has nothing.
   //
+  //
+  // A term the context decoupled ("t": null, "t": {"@id": null}) has no IRI: it comes back as it is, never
+  // @vocab-expanded. Nothing is stored under a bare name, so a lookup by it matches nothing; the tree
+  // expander sees the item's NULL id and drops the member (JSON-LD 1.1 API § 5.1.2, step 13.3).
+  //
   itemP = contextItemLookup(contextP, name);
   if (itemP != NULL)
   {
     if (itemPP != NULL)
       *itemPP = itemP;
 
-    return itemP->id;
+    return (itemP->id != NULL) ? itemP->id : (char*) name;
   }
 
   //

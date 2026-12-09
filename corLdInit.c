@@ -413,6 +413,11 @@ static unsigned char coreTermFlags(const char* name)
       (strcmp(name, "objectType") == 0))
     flags |= KJF_ATTR_TERM;
 
+  // A user-defined TemporalProperty's value keys (corNgsild's ldTemporalTermsAdd adds them at startup): its
+  // value, never a sub-attribute
+  if ((strcmp(name, "dateTimeValue") == 0) || (strcmp(name, "dateValue") == 0) || (strcmp(name, "timeValue") == 0))
+    flags |= KJF_ATTR_TERM;
+
   return flags;
 }
 

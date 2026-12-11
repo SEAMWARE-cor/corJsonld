@@ -117,16 +117,22 @@ bool corLdAlreadyExpanded(const char* value)
 {
   if (value == NULL)
     return false;
+  //
+  // Character by character, the first mismatch ends it - a NUL is a mismatch, so nothing past the end is read.
+  // Every member name of every response comes here (corLdCompact): three strncmp calls were 1 % of a query.
+  //
   if (value[0] == '@')                                 // JSON-LD keyword (@id, @type, @vocab, ...)
     return true;
-  if (strncmp(value, "urn:", 4) == 0)
-    return true;
-  if (strncmp(value, "http://", 7) == 0)
-    return true;
-  if (strncmp(value, "https://", 8) == 0)
-    return true;
 
-  return false;
+  if (value[0] == 'u')                                 // urn:
+    return (value[1] == 'r') && (value[2] == 'n') && (value[3] == ':');
+
+  if ((value[0] != 'h') || (value[1] != 't') || (value[2] != 't') || (value[3] != 'p'))
+    return false;
+
+  const char* colonP = (value[4] == 's') ? &value[5] : &value[4];   // http:// or https://
+
+  return (colonP[0] == ':') && (colonP[1] == '/') && (colonP[2] == '/');
 }
 
 

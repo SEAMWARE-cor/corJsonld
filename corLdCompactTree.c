@@ -105,8 +105,9 @@ static void compactObject(CorNode* objectP, CorLdContext* coreP, int level, CorA
     // and other user contexts may override or define terms). Fall back
     // to core, which carries the canonical NGSI-LD term metadata
     // (@type, @container) that user contexts inherit by reference.
+    // (Without a user context, coreP IS the core: not looked up twice.)
     CorLdItem* termItemP = contextItemLookup(coreP, childP->name);
-    if (termItemP == NULL)
+    if ((termItemP == NULL) && (coreP != corLdCoreContext()))
       termItemP = contextItemLookup(corLdCoreContext(), childP->name);
     //
     // ... and a JsonProperty's `json`, where the spec is blunt: "Raw

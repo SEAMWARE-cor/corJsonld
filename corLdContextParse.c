@@ -60,9 +60,10 @@ static int nameCompare(const char* name, void* itemP)
 
 // -----------------------------------------------------------------------------
 //
-// valueHashCode - djb2 hash over the IRI
+// corLdIriHash - djb2 hash over the IRI: the hash function of every context's valueHT, so that an IRI looked up in
+// several contexts is hashed once (corHashItemLookupWithCode, corLdCompact)
 //
-static unsigned int valueHashCode(const char* iri)
+unsigned int corLdIriHash(const char* iri)
 {
   unsigned int hash = 5381;
 
@@ -130,7 +131,7 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
   memset(contextP, 0, sizeof(CorLdContext));
 
   contextP->nameHT  = corHashTableCreate(kaP, nameHashCode, nameCompare, 128);
-  contextP->valueHT = corHashTableCreate(kaP, valueHashCode, valueCompare, 128);
+  contextP->valueHT = corHashTableCreate(kaP, corLdIriHash, valueCompare, 128);
 
   if (contextP->nameHT == NULL || contextP->valueHT == NULL)
     return NULL;

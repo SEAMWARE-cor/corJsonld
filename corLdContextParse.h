@@ -17,6 +17,14 @@
 
 // -----------------------------------------------------------------------------
 //
+// corLdIriHash - the hash code of an IRI in a context's valueHT
+//
+extern unsigned int corLdIriHash(const char* iri);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corLdContextFromTree -
 //
 extern CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl);

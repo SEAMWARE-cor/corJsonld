@@ -6,6 +6,7 @@
 // Copyright 2026 Seamware
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <stdint.h>                                  // uint64_t
 #include <stdio.h>                                   // snprintf
 #include <stdbool.h>                                 // bool, true, false
 #include <string.h>                                  // strcmp, strlen
@@ -60,19 +61,36 @@ static int nameCompare(const char* name, void* itemP)
 
 // -----------------------------------------------------------------------------
 //
-// valueHashCode - djb2 hash over the IRI
+// corLdIriHash - the hash code of an IRI: the hash function of every context's valueHT, so that an IRI looked up in
+// several contexts is hashed once (corHashItemLookupWithCode, corLdCompact)
 //
-static unsigned int valueHashCode(const char* iri)
+// Eight bytes a step, each folded in with a multiply, and a final mix so the low bits (the slot, a mask of them) depend
+// on all of them: an IRI is ~50 bytes, and byte at a time (djb2) it was the largest item of a query's page (6 %).
+// The codes live only in memory, in the tables that cache them: the function can change from one build to the next.
+//
+unsigned int corLdIriHash(const char* iri)
 {
-  unsigned int hash = 5381;
+  size_t   len = strlen(iri);
+  uint64_t h   = 0x9e3779b97f4a7c15ULL ^ len;
+  uint64_t w;
 
-  while (*iri != 0)
+  while (len >= 8)
   {
-    hash = hash * 33 + (unsigned char) *iri;
-    ++iri;
+    memcpy(&w, iri, 8);
+    h    = (h ^ w) * 0xff51afd7ed558ccdULL;
+    h   ^= h >> 32;
+    iri += 8;
+    len -= 8;
   }
 
-  return hash;
+  w = 0;
+  memcpy(&w, iri, len);
+  h  = (h ^ w) * 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 29;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 32;
+
+  return (unsigned int) h;
 }
 
 
@@ -130,7 +148,7 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
   memset(contextP, 0, sizeof(CorLdContext));
 
   contextP->nameHT  = corHashTableCreate(kaP, nameHashCode, nameCompare, 128);
-  contextP->valueHT = corHashTableCreate(kaP, valueHashCode, valueCompare, 128);
+  contextP->valueHT = corHashTableCreate(kaP, corLdIriHash, valueCompare, 128);
 
   if (contextP->nameHT == NULL || contextP->valueHT == NULL)
     return NULL;

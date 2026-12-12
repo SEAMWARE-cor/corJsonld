@@ -9,7 +9,8 @@
 #include <string.h>                                  // strncmp, strlen
 
 #include "corAlloc/corAlloc.h"                       // corAlloc
-#include "corHash/corHash.h"                         // corHashItemLookup, CorHashListItem
+#include "corHash/corHash.h"                         // corHashItemLookupWithCode, CorHashListItem
+#include "corJsonld/corLdContextParse.h"               // corLdIriHash
 #include "corJsonld/CorLdItem.h"                       // CorLdItem
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTCompact
@@ -23,7 +24,7 @@
 //
 // contextReverseLookup - lookup by IRI in valueHT (handles arrays)
 //
-static CorLdItem* contextReverseLookup(CorLdContext* contextP, const char* iri)
+static CorLdItem* contextReverseLookup(CorLdContext* contextP, const char* iri, unsigned int iriHash)
 {
   if (contextP == NULL)
     return NULL;
@@ -35,7 +36,7 @@ static CorLdItem* contextReverseLookup(CorLdContext* contextP, const char* iri)
   {
     for (int ix = contextP->contexts - 1; ix >= 0; ix--)
     {
-      CorLdItem* itemP = contextReverseLookup(contextP->contextV[ix], iri);
+      CorLdItem* itemP = contextReverseLookup(contextP->contextV[ix], iri, iriHash);
 
       if (itemP != NULL)
         return itemP;
@@ -47,7 +48,7 @@ static CorLdItem* contextReverseLookup(CorLdContext* contextP, const char* iri)
   if (contextP->valueHT == NULL)
     return NULL;
 
-  return (CorLdItem*) corHashItemLookup(contextP->valueHT, iri);
+  return (CorLdItem*) corHashItemLookupWithCode(contextP->valueHT, iri, iriHash);
 }
 
 
@@ -284,13 +285,14 @@ const char* corLdCompact(CorLdContext* contextP, const char* iri, CorAlloc* kaP)
   if (corLdAlreadyExpanded(iri) == false)
     return iri;
 
-  CorLdContext* coreP = corLdCoreContext();
+  CorLdContext* coreP   = corLdCoreContext();
+  unsigned int  iriHash = corLdIriHash(iri);           // once, for every context's valueHT (one hash function)
 
   //
   // Step 2: Reverse lookup in user context (exact term match wins —
   // strongest binding the spec gives us)
   //
-  CorLdItem* itemP = contextReverseLookup(contextP, iri);
+  CorLdItem* itemP = contextReverseLookup(contextP, iri, iriHash);
   if (itemP != NULL)
     return itemP->name;
 
@@ -305,7 +307,7 @@ const char* corLdCompact(CorLdContext* contextP, const char* iri, CorAlloc* kaP)
   //
   CorLdContext* pristineP = corLdCorePristine();
 
-  itemP = contextReverseLookup((pristineP != NULL) ? pristineP : coreP, iri);
+  itemP = contextReverseLookup((pristineP != NULL) ? pristineP : coreP, iri, iriHash);
   if (itemP != NULL)
     return itemP->name;
 

@@ -22,7 +22,7 @@
 // userContextP is the request's @context (from Link header or already-
 // parsed body @context — what corNgsild.contextP holds); NULL means the
 // core context alone. Core terms win either way (corLdExpand). If the tree carries its own @context (root for an
-// object body, per-element for a batch array — both per § 4.6.x), it
+// object body, per-element for a batch array — both per TS 104-176 § 6.2.4), it
 // overrides userContextP for that subtree only and is stripped after
 // use.
 //

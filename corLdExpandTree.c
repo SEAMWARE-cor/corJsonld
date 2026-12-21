@@ -450,7 +450,7 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
       }
 
       //
-      // § 4.5.x / JSON-LD — when the term carries `@type: @vocab`, its
+      // § 8.2.4 / JSON-LD — when the term carries `@type: @vocab`, its
       // string values are themselves vocab terms and must be expanded
       // through the active @context. Core-context terms that need this:
       // propertyNames, relationshipNames, watchedAttributes,

@@ -26,7 +26,7 @@ standalone.
   call, not just individual terms.
 - **Thread-safe cache** — mutex-protected, LRU eviction, concurrent-download
   dedup, with `Implicit` / `Cached` / `Hosted` context kinds and short-lived
-  *volatile* contexts (NGSI-LD § 5.13), retired by a TTL reaper.
+  *volatile* contexts (NGSI-LD § 13), retired by a TTL reaper.
 - **Core context** — the NGSI-LD core context is loaded at init and is always in
   force: its terms are looked up before the user context's, so a user context
   cannot redefine them.
@@ -112,7 +112,7 @@ An application that serves @contexts itself (a broker's `/jsonldContexts/{id}`) 
 it says is its own is answered with its context - never downloaded, never cached a
 second time as a `Cached` copy.
 
-The core context's cache entry is of kind `Cached` (NGSI-LD § 5.13.1): a local copy of
+The core context's cache entry is of kind `Cached` (NGSI-LD § 13.1): a local copy of
 the @context at its external URL, compiled in instead of downloaded.
 
 ### Expansion / compaction

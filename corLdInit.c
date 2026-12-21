@@ -667,10 +667,10 @@ static CorLdContext* coreContextFromEmbedded(CorAlloc* kaP)
     // corLdCoreContextBody lives for the process lifetime, so we point at
     // it directly rather than duplicating.
     //
-    // Its kind is "Cached" (§ 5.13.1): a copy of the @context at an external URL, kept so that it is
+    // Its kind is "Cached" (§ 13.1): a copy of the @context at an external URL, kept so that it is
     // never downloaded - compiled in instead of fetched. Not "ImplicitlyCreated", which is a @context
     // the broker creates ex-novo for a user request. As every Cached one, it is not served on demand
-    // (§ 5.13.4.4: OperationNotSupported), its metadata is.
+    // (§ 13.4.4: OperationNotSupported), its metadata is.
     //
     contextP->body = (char*) corLdCoreContextBody;
     contextP->kind = CorLdKindCached;

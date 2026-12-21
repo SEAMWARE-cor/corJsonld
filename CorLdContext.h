@@ -16,7 +16,7 @@
 
 // -----------------------------------------------------------------------------
 //
-// CorLdContextKind - per NGSI-LD § 5.13.1
+// CorLdContextKind - per NGSI-LD § 13.1
 //
 typedef enum CorLdContextKind
 {

@@ -347,7 +347,7 @@ CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
   //
   // Step 7: Cache the result
   //
-  // A context downloaded via URL is Cached (§ 5.13.1: "contexts that
+  // A context downloaded via URL is Cached (§ 13.1: "contexts that
   // have been cached as a side effect of processing API operations").
   // ImplicitlyCreated is reserved for inline-object @contexts the
   // broker wraps and assigns its own URL — those flows set kind on

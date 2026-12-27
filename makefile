@@ -106,7 +106,7 @@ all: $(OBJDIR)/$(LIB_SO) $(OBJDIR)/$(LIB)
 
 $(FLAGSTAMP): FORCE
 						@mkdir -p $(OBJDIR)
-						@echo '$(CFLAGS)' | cmp -s - $@ 2>/dev/null || echo '$(CFLAGS)' > $@
+						@echo '$(CC) $(CFLAGS)' | cmp -s - $@ 2>/dev/null || echo '$(CC) $(CFLAGS)' > $@
 
 FORCE:
 

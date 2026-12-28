@@ -12,6 +12,8 @@
 
 #include "corAlloc/CorAlloc.h"                       // CorAlloc
 #include "corAlloc/corAlloc.h"                       // corAlloc
+#include "corAlloc/corAllocBufferInit.h"             // corAllocBufferInit
+#include "corAlloc/corAllocBufferReset.h"            // corAllocBufferReset
 #include "corAlloc/corAllocStrdup.h"                 // corAllocStrdup
 #include "corTree/CorNode.h"                         // CorNode
 #include "corJson/corJsonParse.h"                    // corJsonParse
@@ -22,7 +24,6 @@
 #include "corJsonld/CorLdContextCache.h"               // CorLdContextCache (for corLdCacheGet()->kaP)
 #include "corJsonld/corLdCache.h"                      // corLdCacheLookup, corLdCacheInsert
 #include "corJsonld/corLdContextParse.h"               // corLdContextFromObject, corLdContextFromTree
-#include "corJsonld/corLdUrlResolve.h"                 // corLdUrlResolve
 #include "corJsonld/corLdInit.h"                       // CorLdDownloadFunction, CORLD_CORE_CONTEXT_URL
 #include "corJsonld/corLdDownload.h"                   // Own interface
 
@@ -148,11 +149,53 @@ void corLdSetOwnContext(CorLdOwnContextFunction fn)
 
 // -----------------------------------------------------------------------------
 //
+// corLdContextFromTreeAt - defined in corLdContextParse.c
+//
+extern CorLdContext* corLdContextFromTreeAt(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl, int depth);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// downloadedContext - the context of a downloaded document: 'atContextP' is its @context member
+//
+// An @context that is a string - the URL of another one - is an array of that one: the document keeps its own URL and its
+// own place in the cache.
+//
+static CorLdContext* downloadedContext(CorNode* atContextP, CorAlloc* kaP, const char* url, int depth)
+{
+  if (atContextP->type == CorObject)
+    return corLdContextFromObject(atContextP, kaP, url);
+
+  if (atContextP->type == CorString)
+  {
+    CorNode element = *atContextP;
+    CorNode array;
+
+    element.name = NULL;
+    element.next = NULL;
+
+    memset(&array, 0, sizeof(array));
+    array.type       = CorArray;
+    array.value.head = &element;
+    array.value.tail = &element;
+
+    return corLdContextFromTreeAt(&array, kaP, url, depth);
+  }
+
+  return corLdContextFromTreeAt(atContextP, kaP, url, depth);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // contextDownload - download an @context document and build its context, in storeP
 //
-// The caller has claimed the URL (corLdCacheDownloadingAdd), and gives it back.
+// storeP frees nothing before the process ends, so it gets only what stays: the document is parsed, and its context built a
+// first time, in an allocator of this function's own. A document that is no valid @context costs storeP nothing.
 //
-static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc* kaP)
+static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, int depth)
 {
   CorLdDownloadFunction downloadFn = corLdDownloadGet();
 
@@ -171,31 +214,23 @@ static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc
     return NULL;
   }
 
+  CorAlloc scratch;
+  char     scratchBuf[256];
+
+  corAllocBufferInit(&scratch, scratchBuf, sizeof(scratchBuf), 16 * 1024, NULL, "@context download");
+
   //
-  // corJsonParse is destructive: a copy of the body as downloaded, for GET /jsonldContexts/{id}
+  // corJsonParse is destructive: it gets a copy, 'body' stays as downloaded, for GET /jsonldContexts/{id}
   //
-  char*         bodyCopy   = corAllocStrdup(storeP, body);
   CorLdContext* contextP   = NULL;
   CorJson       corJson;
-  CorJson*      corJsonP   = corJsonCreate(&corJson, kaP);
-  CorNode*      documentP  = corJsonParse(corJsonP, body);
+  CorJson*      corJsonP   = corJsonCreate(&corJson, &scratch);
+  char*         copy       = corAllocStrdup(&scratch, body);
+  CorNode*      documentP  = (copy != NULL) ? corJsonParse(corJsonP, copy) : NULL;
   CorNode*      atContextP = (documentP != NULL) ? corTreeLookup(documentP, "@context") : NULL;
 
-  if ((atContextP != NULL) && (atContextP->type == CorString))
-  {
-    //
-    // The URL of another @context, relative to that of this one: follow it
-    //
-    corLdCacheDownloadingRemove(url);
-
-    const char* redirectUrl = corLdUrlResolve(url, atContextP->value.s, kaP);
-
-    free(body);
-    return corLdContextFromUrl(redirectUrl, kaP);
-  }
-
-  if (atContextP != NULL)
-    contextP = (atContextP->type == CorObject) ? corLdContextFromObject(atContextP, storeP, url) : corLdContextFromTree(atContextP, storeP, url);
+  if ((atContextP != NULL) && (downloadedContext(atContextP, &scratch, url, depth) != NULL))
+    contextP = downloadedContext(atContextP, storeP, url, depth);
 
   if (contextP != NULL)
   {
@@ -203,7 +238,7 @@ static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc
       contextP->url = corAllocStrdup(storeP, url);
 
     contextP->id   = contextP->url;
-    contextP->body = bodyCopy;
+    contextP->body = corAllocStrdup(storeP, body);
 
     //
     // A context downloaded via URL is Cached (§ 13.1: "contexts that
@@ -217,6 +252,7 @@ static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc
     corLdCacheInsert(contextP);
   }
 
+  corAllocBufferReset(&scratch, false);
   free(body);
 
   return contextP;
@@ -226,9 +262,9 @@ static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc
 
 // -----------------------------------------------------------------------------
 //
-// corLdContextFromUrl -
+// corLdContextFromUrlAt - corLdContextFromUrl, 'depth' downloads down
 //
-CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
+CorLdContext* corLdContextFromUrlAt(const char* url, CorAlloc* kaP, int depth)
 {
   if (url == NULL)
     return NULL;
@@ -289,6 +325,20 @@ CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
   }
 
   //
+  // An @context that names another, that names another ... - and every one of them a URL never seen before: no cycle, and no
+  // end. (JSON-LD 1.1 API, § 4.1.2, step 5.2.3: 'context overflow'.)
+  //
+  if (depth >= 10)
+  {
+    CorLdErrorFunction errorFn = corLdErrorGet();
+
+    if (errorFn != NULL)
+      errorFn(400, "Invalid @context", "more than 10 levels of @contexts that refer to other @contexts by URL");
+
+    return NULL;
+  }
+
+  //
   // Step 2: Check if another thread is downloading this URL
   //
   // If so, look in the cache until it lands. If that download fails, the URL is no longer taken, and this thread downloads
@@ -340,10 +390,20 @@ CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
   contextP = corLdCacheLookup(url);
 
   if (contextP == NULL)
-    contextP = contextDownload(url, storeP, kaP);
+    contextP = contextDownload(url, storeP, depth + 1);
 
   corLdCacheDownloadingRemove(url);
 
   return contextP;
 }
 
+
+
+// -----------------------------------------------------------------------------
+//
+// corLdContextFromUrl -
+//
+CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
+{
+  return corLdContextFromUrlAt(url, kaP, 0);
+}

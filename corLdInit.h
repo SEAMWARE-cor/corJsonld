@@ -78,7 +78,13 @@ extern void      corLdSleepMs(int ms);
 
 // -----------------------------------------------------------------------------
 //
-// corLdInit -
+// corLdInit - load the core @context, and set up the cache. 0, or -1: no usable core @context (or no 'kaP')
+//
+// 'kaP' is what the library keeps lives in - the core @context and the cached ones - until corLdCleanup: it grows with every
+// @context downloaded. If more than one thread uses the library, it must be thread-safe (corAllocThreadSafe).
+//
+// coreContextUrl: NULL, or CORLD_CORE_CONTEXT_URL, is the core @context compiled into the library. Any other URL is
+// downloaded, and must define @vocab.
 //
 extern int corLdInit(CorAlloc* kaP, const char* coreContextUrl, CorLdDownloadFunction downloadFn, CorLdErrorFunction errorFn);
 
@@ -86,7 +92,7 @@ extern int corLdInit(CorAlloc* kaP, const char* coreContextUrl, CorLdDownloadFun
 
 // -----------------------------------------------------------------------------
 //
-// corLdCleanup -
+// corLdCleanup - forget everything corLdInit set up; 'kaP' is the caller's to free
 //
 extern void corLdCleanup(void);
 

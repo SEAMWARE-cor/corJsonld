@@ -18,7 +18,10 @@
 
 // -----------------------------------------------------------------------------
 //
-// corLdContextFromUrl -
+// corLdContextFromUrl - the @context at 'url': from the cache, or downloaded and cached. NULL if there is none
+//
+// While another thread downloads the same URL, this one waits for it - three seconds at most. What is wrong with an @context
+// that was downloaded but cannot be used (cyclic, invalid) is reported to corLdInit's errorFn.
 //
 extern CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP);
 

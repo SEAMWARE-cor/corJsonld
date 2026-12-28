@@ -8,8 +8,8 @@
 //
 #include <unistd.h>                              // usleep
 #include <stdbool.h>                                 // bool, true, false
-#include <stdlib.h>                                  // strdup, free
-#include <string.h>                                  // memset, strcmp
+#include <stdlib.h>                                  // malloc, free
+#include <string.h>                                  // memset, memcpy, strcmp
 
 #include <pthread.h>                                 // pthread_mutex_init, pthread_mutex_destroy
 
@@ -41,6 +41,7 @@
 //
 static CorLdContextCache      corLdGlobalCache;
 static CorLdContext*          corLdCoreContextP     = NULL;
+static const char*            corLdCoreUrl          = CORLD_CORE_CONTEXT_URL;
 static bool                  corLdInitialized      = false;
 
 // Core @vocab — the core context ALWAYS carries @vocab (corLdInit refuses
@@ -88,16 +89,12 @@ static void coreContextPrefixSnapshot(CorLdContext* contextP)
     return;
   }
 
-  if (contextP->nameHT == NULL)
-    return;
-
   for (int slot = 0; slot < contextP->nameHT->arraySize; slot++)
   {
     for (CorHashListItem* lP = contextP->nameHT->array[slot]; lP != NULL; lP = lP->next)
     {
       CorLdItem* itP = (CorLdItem*) lP->data;
-      if (itP == NULL || itP->name == NULL || itP->id == NULL) continue;
-      if (itP->name[0] == '@') continue;
+      if (itP->id == NULL) continue;
 
       int idLen = (int) strlen(itP->id);
       if (idLen < 1) continue;
@@ -122,29 +119,22 @@ static void coreContextPrefixSnapshot(CorLdContext* contextP)
 
 // -----------------------------------------------------------------------------
 //
-// The PRISTINE core context — a second parse, never rewritten
+// The PRISTINE core context — a copy, never rewritten
 //
 // coreContextRewriteToShort() sets every core term's id to its own name, so the
 // working core context knows NONE of its own IRIs. That is a good optimisation
-// for the hot expand path and a trap for everything else: four separate places
-// needed the real IRIs and each grew its own workaround —
+// for the hot expand path; whatever needs a real core IRI asks this copy:
 //
-//   - valueCompare() dereferences itemP->id at LOOKUP time, so the core
-//     valueHT compares an IRI against a short name and never matches. That is
-//     why corLdCompact's core reverse lookup was dead code, and why a core term
-//     sent in its expanded spelling was unrecognised on input.
-//   - corLdPrefixExpand() concatenated prefixItemP->id with the suffix, i.e.
-//     the prefix NAME — `ngsi-ld:speed` was stored as `ngsi-ldspeed`, with a
-//     201 and no error.
-//   - the prefix snapshot below existed ONLY to capture ids before the rewrite.
+//   - the reverse lookups (corLdCompact, corLdCoreItemByIri): valueCompare()
+//     dereferences itemP->id at LOOKUP time, so the working copy's valueHT
+//     compares an IRI against a short name and never matches
+//   - corLdPrefixExpand(): the IRI of a core prefix
+//   - the prefix snapshot (corLdCorePrefixes)
 //
-// So: parse it twice. The rewritten copy stays exactly as it was; this one is
-// never touched, and anything needing a real IRI asks it. Costs one extra parse
-// of ~100 terms at init and nothing per request.
+// Costs a copy of ~200 terms at init and nothing per request.
 //
 static CorLdContext* corLdCorePristineP = NULL;
 
-static void coreContextClassifyFlags(CorLdContext* contextP);   // defined below
 
 
 // -----------------------------------------------------------------------------
@@ -160,51 +150,68 @@ CorLdContext* corLdCorePristine(void)
 
 // -----------------------------------------------------------------------------
 //
-// coreContextPristineBuild - the second parse
+// coreContextCopy - a copy of a context's terms: tables and items of its own, the strings shared
 //
-// Built from the context's own body, which both init paths keep (the embedded
-// one points at the compiled-in string, a downloaded one at its copy), so this
-// is one mechanism rather than one per path.
+// The items' KJF_* flags are copied too: the pristine items are handed OUT - corLdExpand returns one as *itemPP and
+// corLdExpandTree then ORs itemP->flags onto the node, which is how a structural member is told from a sub-attribute.
 //
-// Deliberately NOT cache-inserted and NOT given a body: it is an internal
-// lookup table, and inserting it would collide with the real core context on
-// the same URL.
-//
-static void coreContextPristineBuild(const char* bodyStr, CorAlloc* kaP)
+static CorLdContext* coreContextCopy(CorLdContext* contextP, CorAlloc* kaP)
 {
-  if (bodyStr == NULL)
-    return;
+  CorLdContext* copyP = (CorLdContext*) corAlloc(kaP, sizeof(CorLdContext));
 
-  char* body = strdup(bodyStr);      // corJsonParse is destructive
+  if (copyP == NULL)
+    return NULL;
 
-  if (body == NULL)
-    return;
+  *copyP      = *contextP;
+  copyP->next = NULL;
 
-  CorJson corJson;
-  CorJson* corJsonP = corJsonCreate(&corJson, kaP);
-  CorNode* treeP = corJsonParse(corJsonP, body);
-
-  if (treeP != NULL)
+  if (contextP->isArray == true)
   {
-    CorNode* atContextP = corTreeLookup(treeP, "@context");
+    copyP->contextV = (CorLdContext**) corAlloc(kaP, contextP->contexts * sizeof(CorLdContext*));
 
-    if (atContextP != NULL)
+    if (copyP->contextV == NULL)
+      return NULL;
+
+    for (int ix = 0; ix < contextP->contexts; ix++)
     {
-      corLdCorePristineP = corLdContextFromObject(atContextP, kaP, CORLD_CORE_CONTEXT_URL);
+      copyP->contextV[ix] = coreContextCopy(contextP->contextV[ix], kaP);
 
-      //
-      // ⚠️ Classify it too. These items are handed OUT - corLdExpand returns one
-      // as *itemPP and corLdExpandTree then ORs itemP->flags onto the node, which
-      // is how a structural member is told from a sub-attribute. Unclassified
-      // items OR in zero, so `observedAt` sent in its expanded spelling stopped
-      // being structural and was normalized into a Property ("'observedAt' must
-      // be a string"). Costs one pass over ~100 terms at init.
-      //
-      coreContextClassifyFlags(corLdCorePristineP);
+      if (copyP->contextV[ix] == NULL)
+        return NULL;
+    }
+
+    return copyP;
+  }
+
+  if (contextP->nameHT == NULL)                    // another version of the core: no terms (CorLdContext.ignored)
+    return copyP;
+
+  copyP->nameHT  = corHashTableCreate(kaP, contextP->nameHT->hashCodeFunction,  contextP->nameHT->compareFunction,  contextP->nameHT->arraySize);
+  copyP->valueHT = corHashTableCreate(kaP, contextP->valueHT->hashCodeFunction, contextP->valueHT->compareFunction, contextP->valueHT->arraySize);
+
+  if ((copyP->nameHT == NULL) || (copyP->valueHT == NULL))
+    return NULL;
+
+  for (int slot = 0; slot < contextP->nameHT->arraySize; slot++)
+  {
+    for (CorHashListItem* lP = contextP->nameHT->array[slot]; lP != NULL; lP = lP->next)
+    {
+      CorLdItem* itemP = (CorLdItem*) corAlloc(kaP, sizeof(CorLdItem));
+
+      if (itemP == NULL)
+        return NULL;
+
+      *itemP = *((CorLdItem*) lP->data);
+
+      if (corHashItemAdd(copyP->nameHT, itemP->name, itemP) != 0)
+        return NULL;
+
+      if ((itemP->id != NULL) && (corHashItemAdd(copyP->valueHT, itemP->id, itemP) != 0))
+        return NULL;
     }
   }
 
-  free(body);
+  return copyP;
 }
 
 
@@ -214,8 +221,7 @@ static void coreContextPristineBuild(const char* bodyStr, CorAlloc* kaP)
 // corLdCoreItemByIri - the core term a fully-expanded IRI names, or NULL
 //
 // A plain reverse lookup in the pristine copy, where valueHT's keys and
-// itemP->id agree because nothing flattened them. This used to be a dedicated
-// pre-rewrite hash table; the pristine context makes it an ordinary lookup.
+// itemP->id agree because nothing flattened them.
 //
 static struct CorLdItem* pristineReverseLookup(CorLdContext* contextP, const char* iri)
 {
@@ -234,9 +240,6 @@ static struct CorLdItem* pristineReverseLookup(CorLdContext* contextP, const cha
 
     return NULL;
   }
-
-  if (contextP->valueHT == NULL)
-    return NULL;
 
   return (struct CorLdItem*) corHashItemLookup(contextP->valueHT, iri);
 }
@@ -330,6 +333,17 @@ CorLdErrorFunction corLdErrorGet(void)
 
 // -----------------------------------------------------------------------------
 //
+// corLdCoreUrlGet - internal, used by corLdDownload.c via extern: the URL of the core context, configured or default
+//
+const char* corLdCoreUrlGet(void)
+{
+  return corLdCoreUrl;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // coreContextRewriteToShort - rewrite each core item's id to its name
 //
 // The core-context shortcut keeps NGSI-LD core terms in their short form
@@ -343,9 +357,6 @@ CorLdErrorFunction corLdErrorGet(void)
 //
 static void coreContextRewriteToShort(CorLdContext* contextP)
 {
-  if (contextP == NULL)
-    return;
-
   if (contextP->isArray == true)
   {
     for (int ix = 0; ix < contextP->contexts; ix++)
@@ -362,10 +373,7 @@ static void coreContextRewriteToShort(CorLdContext* contextP)
     {
       CorLdItem* itemP = (CorLdItem*) lP->data;
 
-      if (itemP == NULL || itemP->id == NULL || itemP->name == NULL)
-        continue;
-
-      if (itemP->id[0] == '@')
+      if ((itemP->id == NULL) || (itemP->id[0] == '@'))
         continue;
 
       itemP->id = itemP->name;
@@ -429,9 +437,6 @@ static unsigned char coreTermFlags(const char* name)
 //
 static void coreContextClassifyFlags(CorLdContext* contextP)
 {
-  if (contextP == NULL)
-    return;
-
   if (contextP->isArray == true)
   {
     for (int ix = 0; ix < contextP->contexts; ix++)
@@ -447,9 +452,6 @@ static void coreContextClassifyFlags(CorLdContext* contextP)
     for (CorHashListItem* lP = contextP->nameHT->array[slot]; lP != NULL; lP = lP->next)
     {
       CorLdItem* itemP = (CorLdItem*) lP->data;
-
-      if (itemP == NULL || itemP->name == NULL)
-        continue;
 
       itemP->flags = coreTermFlags(itemP->name);
     }
@@ -505,10 +507,15 @@ int corLdCoreTermsAdd(const CorLdCoreTerm* termV, CorAlloc* kaP)
     itemP->id        = itemP->name;
     itemP->type      = (tP->type != NULL) ? corAllocStrdup(kaP, tP->type) : NULL;
     itemP->container = CorLdContainerNone;
+
+    if ((itemP->name == NULL) || ((tP->type != NULL) && (itemP->type == NULL)))
+      return -1;
+
     itemP->flags     = coreTermFlags(itemP->name);
 
-    corHashItemAdd(coreP->nameHT,  itemP->name, itemP);
-    corHashItemAdd(coreP->valueHT, itemP->id, itemP);
+    if ((corHashItemAdd(coreP->nameHT, itemP->name, itemP) != 0) || (corHashItemAdd(coreP->valueHT, itemP->id, itemP) != 0))
+      return -1;
+
     ++added;
   }
 
@@ -572,7 +579,7 @@ int corLdCoreTermIdsSet(const char* const* nameV, int count, CorAlloc* kaP, cons
     {
       CorLdItem* itemP = (CorLdItem*) lP->data;
 
-      if ((itemP != NULL) && (itemP->termId == 0))
+      if (itemP->termId == 0)
       {
         if (missingP != NULL)
           *missingP = itemP->name;
@@ -605,63 +612,48 @@ struct CorLdItem* corLdCoreItemById(uint16_t termId)
 
 // -----------------------------------------------------------------------------
 //
+// coreContextPrepare - what every core context gets, once: its terms classified, its pristine copy, the prefix snapshot, and
+// its terms rewritten to their short names, so the expander returns those for core terms with zero per-call work
+//
+static bool coreContextPrepare(CorLdContext* contextP, CorAlloc* kaP)
+{
+  coreContextClassifyFlags(contextP);
+
+  corLdCorePristineP = coreContextCopy(contextP, kaP);
+  if (corLdCorePristineP == NULL)
+    return false;
+
+  coreContextPrefixSnapshot(corLdCorePristineP);
+  coreContextRewriteToShort(contextP);
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // coreContextFromEmbedded - parse the compiled-in core context body
 //
 static CorLdContext* coreContextFromEmbedded(CorAlloc* kaP)
 {
   //
-  // strdup because corJsonParse is destructive
+  // A copy, because corJsonParse is destructive
   //
-  char* body = strdup(corLdCoreContextBody);
+  char* body = (char*) malloc(sizeof(corLdCoreContextBody));
 
   if (body == NULL)
     return NULL;
 
-  CorJson corJson;
-  CorJson* corJsonP = corJsonCreate(&corJson, kaP);
+  memcpy(body, corLdCoreContextBody, sizeof(corLdCoreContextBody));
 
-  CorNode* treeP = corJsonParse(corJsonP, body);
+  CorJson       corJson;
+  CorJson*      corJsonP = corJsonCreate(&corJson, kaP);
+  CorNode*      treeP    = corJsonParse(corJsonP, body);
+  CorLdContext* contextP = (treeP != NULL) ? corLdContextFromObject(corTreeLookup(treeP, "@context"), kaP, CORLD_CORE_CONTEXT_URL) : NULL;
 
-  if (treeP == NULL)
+  if ((contextP != NULL) && (coreContextPrepare(contextP, kaP) == true))
   {
-    free(body);
-    return NULL;
-  }
-
-  CorNode* atContextP = corTreeLookup(treeP, "@context");
-
-  if (atContextP == NULL)
-  {
-    free(body);
-    return NULL;
-  }
-
-  CorLdContext* contextP = corLdContextFromObject(atContextP, kaP, CORLD_CORE_CONTEXT_URL);
-
-  if (contextP != NULL)
-  {
-    //
-    // Snapshot prefix-shaped terms (e.g. ngsi-ld → https://uri.etsi.org/ngsi-ld/)
-    // BEFORE the rewrite — the rewrite flattens id to name and the prefix
-    // URL is gone after. corLdCorePrefixes() serves the snapshot for
-    // compact-IRI emission in corLdCompact step 5.
-    //
-    // The second, un-rewritten parse. Everything that needs a real core IRI
-    // reads it from here — see the comment on corLdCorePristineP.
-    coreContextPristineBuild(corLdCoreContextBody, kaP);
-
-    // Prefix snapshot for corLdCompact's longest-match scan. Taken from the
-    // PRISTINE copy now, so it is an ordinary derived cache rather than
-    // something that has to happen before the rewrite.
-    coreContextPrefixSnapshot((corLdCorePristineP != NULL) ? corLdCorePristineP : contextP);
-
-    //
-    // Core-context shortcut: rewrite each item's id to its name so the
-    // expander returns short forms for core terms with zero per-call work.
-    //
-    coreContextRewriteToShort(contextP);
-    coreContextClassifyFlags(contextP);
-
     //
     // Preserve the compiled-in body for GET /jsonldContexts/{id}.
     // corLdCoreContextBody lives for the process lifetime, so we point at
@@ -676,6 +668,8 @@ static CorLdContext* coreContextFromEmbedded(CorAlloc* kaP)
     contextP->kind = CorLdKindCached;
     corLdCacheInsert(contextP);
   }
+  else
+    contextP = NULL;
 
   free(body);
   return contextP;
@@ -692,6 +686,9 @@ int corLdInit(CorAlloc* kaP, const char* coreContextUrl, CorLdDownloadFunction d
   if (corLdInitialized == true)
     return 0;
 
+  if (kaP == NULL)
+    return -1;
+
   memset(&corLdGlobalCache, 0, sizeof(corLdGlobalCache));
   pthread_mutex_init(&corLdGlobalCache.mutex, NULL);
   corLdGlobalCache.maxEntries = 100;
@@ -700,28 +697,43 @@ int corLdInit(CorAlloc* kaP, const char* coreContextUrl, CorLdDownloadFunction d
   corLdErrorFn                = errorFn;
   corLdInitialized            = true;
 
+  if (coreContextUrl != NULL)
+  {
+    corLdCoreUrl = corAllocStrdup(kaP, coreContextUrl);
+
+    if (corLdCoreUrl == NULL)
+    {
+      corLdCleanup();
+      return -1;
+    }
+  }
+
   //
   // If no URL given, or it matches the default, use the embedded body
   //
-  if (coreContextUrl == NULL || strcmp(coreContextUrl, CORLD_CORE_CONTEXT_URL) == 0)
-  {
+  if (strcmp(corLdCoreUrl, CORLD_CORE_CONTEXT_URL) == 0)
     corLdCoreContextP = coreContextFromEmbedded(kaP);
-    if (corLdCoreContextP == NULL)
-      return -1;
-  }
   else
   {
     //
     // Non-default URL: download from network
     //
-    corLdCoreContextP = corLdContextFromUrl(coreContextUrl, kaP);
-    if (corLdCoreContextP == NULL)
-      return -1;
+    CorLdContext* contextP = corLdContextFromUrl(coreContextUrl, kaP);
 
-    coreContextPristineBuild(corLdCoreContextP->body, kaP);
-    coreContextPrefixSnapshot((corLdCorePristineP != NULL) ? corLdCorePristineP : corLdCoreContextP);
-    coreContextRewriteToShort(corLdCoreContextP);
-    coreContextClassifyFlags(corLdCoreContextP);
+    //
+    // A document whose @context is one other - its URL, or an array of one: the core is that one
+    //
+    while ((contextP != NULL) && (contextP->isArray == true) && (contextP->contexts == 1))
+      contextP = contextP->contextV[0];
+
+    if ((contextP != NULL) && (coreContextPrepare(contextP, kaP) == true))
+      corLdCoreContextP = contextP;
+  }
+
+  if (corLdCoreContextP == NULL)
+  {
+    corLdCleanup();
+    return -1;
   }
 
   //
@@ -738,6 +750,7 @@ int corLdInit(CorAlloc* kaP, const char* coreContextUrl, CorLdDownloadFunction d
   if (corLdCoreVocab == NULL)
   {
     COR_E("Core context has no @vocab member — broker cannot expand unknown user terms. Refusing to start.");
+    corLdCleanup();
     return -1;
   }
   corLdCoreVocabLen = (int) strlen(corLdCoreVocab);
@@ -758,11 +771,15 @@ void corLdCleanup(void)
 
   pthread_mutex_destroy(&corLdGlobalCache.mutex);
   memset(&corLdGlobalCache, 0, sizeof(corLdGlobalCache));
-  corLdCoreContextP = NULL;
-  corLdDownloadFn   = NULL;
-  corLdInitialized  = false;
-  corLdCoreVocab    = NULL;
-  corLdCoreVocabLen = 0;
-  coreItemV         = NULL;
-  coreItemCount     = 0;
+  corLdCoreContextP  = NULL;
+  corLdCorePristineP = NULL;
+  corLdCoreUrl       = CORLD_CORE_CONTEXT_URL;
+  corePrefixN        = 0;
+  corLdDownloadFn    = NULL;
+  corLdErrorFn       = NULL;
+  corLdInitialized   = false;
+  corLdCoreVocab     = NULL;
+  corLdCoreVocabLen  = 0;
+  coreItemV          = NULL;
+  coreItemCount      = 0;
 }

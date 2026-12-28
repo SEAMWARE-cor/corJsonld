@@ -72,7 +72,7 @@ jobs:
       - name: The libraries it links
         run: |
           for lib in corBase corLog corAlloc corTree corJson corHash; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
-          for lib in corBase corLog corAlloc corTree corJson corHash; do make -j3 -C ../$lib EXTRA_CFLAGS=-Wno-nonportable-include-path all; done
+          for lib in corBase corLog corAlloc corTree corJson corHash; do make -j3 -C ../$lib EXTRA_CFLAGS=-Wno-nonportable-include-path lib$lib.a; done
 
       - name: Unit tests
         run: make -j3 EXTRA_CFLAGS=-Wno-nonportable-include-path test

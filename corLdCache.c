@@ -13,7 +13,7 @@
 #include "corAlloc/CorAlloc.h"                        // CorAlloc, corAlloc
 #include "corAlloc/corAlloc.h"                        // corAlloc
 
-#include "corJsonld/corLdInit.h"                         // corLdOwner
+#include "corJsonld/corLdInit.h"                         // corLdOwner, corLdCoreContext
 #include "corJsonld/CorLdContextCache.h"               // CorLdContextCache
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTCache
 #include "corJsonld/corLdCache.h"                      // Own interface
@@ -99,7 +99,24 @@ CorLdContext* corLdCacheLookup(const char* idOrUrl)
 
 // -----------------------------------------------------------------------------
 //
+// evictable - may this entry be dropped to make room for another?
+//
+// Only what can be downloaded again: a Cached context - and the stub of another version of the core. Hosted and implicitly
+// created ones exist here only and "shall be served by brokers on-demand" (TS 104-175 § 13.1), the volatile ones among them
+// until their time is up (corLdCacheReapVolatile). The core context itself is always in use.
+//
+static bool evictable(CorLdContext* contextP)
+{
+  return ((contextP->kind == CorLdKindCached) || (contextP->ignored == true)) && (contextP != corLdCoreContext());
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corLdCacheInsert -
+//
+// maxEntries is the limit for the entries that can be evicted: past it, the one used longest ago goes.
 //
 // Hosted contexts have no URL (only a broker-assigned id); downloaded ones
 // have both and by convention id == url. Either key is acceptable so long as
@@ -119,9 +136,12 @@ void corLdCacheInsert(CorLdContext* contextP)
   //
   const char* key = (contextP->id != NULL) ? contextP->id : contextP->url;
 
-  CorLdContext* existingP = cacheP->first;
+  CorLdContext* prevP      = NULL;
+  CorLdContext* lruP       = NULL;
+  CorLdContext* lruPrevP   = NULL;
+  int           evictables = 0;
 
-  while (existingP != NULL)
+  for (CorLdContext* existingP = cacheP->first; existingP != NULL; existingP = existingP->next)
   {
     if (idMatch(existingP->id, key) || idMatch(existingP->url, key))
     {
@@ -129,31 +149,25 @@ void corLdCacheInsert(CorLdContext* contextP)
       return;
     }
 
-    existingP = existingP->next;
+    if (evictable(existingP) == true)
+    {
+      ++evictables;
+
+      if ((lruP == NULL) || (existingP->usedAt <= lruP->usedAt))    // '<=': usedAt is in seconds - of equals, the oldest entry
+      {
+        lruP     = existingP;
+        lruPrevP = prevP;
+      }
+    }
+
+    prevP = existingP;
   }
 
   //
   // Evict LRU if cache is full
   //
-  if (cacheP->count >= cacheP->maxEntries)
+  if ((evictables >= cacheP->maxEntries) && (lruP != NULL) && (evictable(contextP) == true))
   {
-    CorLdContext*  lruP     = cacheP->first;
-    CorLdContext*  lruPrevP = NULL;
-    CorLdContext*  prevP    = NULL;
-    CorLdContext*  nodeP    = cacheP->first;
-
-    while (nodeP != NULL)
-    {
-      if (nodeP->usedAt < lruP->usedAt)
-      {
-        lruP     = nodeP;
-        lruPrevP = prevP;
-      }
-
-      prevP = nodeP;
-      nodeP = nodeP->next;
-    }
-
     if (lruPrevP != NULL)
       lruPrevP->next = lruP->next;
     else
@@ -400,6 +414,3 @@ void corLdCacheDownloadingRemove(const char* url)
 
   pthread_mutex_unlock(&cacheP->mutex);
 }
-
-
-

@@ -26,7 +26,10 @@ extern CorLdContext* corLdCacheLookup(const char* url);
 
 // -----------------------------------------------------------------------------
 //
-// corLdCacheInsert -
+// corLdCacheInsert - add a context, unless one with its id or URL is there already
+//
+// At most 'maxEntries' (100) contexts that can be downloaded again are kept: past it, the one used the longest time ago goes.
+// The core context, and those of kind Hosted and ImplicitlyCreated, exist nowhere else: never evicted, and not counted.
 //
 extern void corLdCacheInsert(CorLdContext* contextP);
 

@@ -88,7 +88,8 @@ void            corLdCleanup(void);
 CorLdContext*    corLdCoreContext(void);
 ```
 
-Initialize once at startup. Pass `NULL` for `coreContextUrl` to use the embedded
+Initialize once at startup. `kaP` holds what the library keeps - the core context and the
+cached ones; threads that share the library need it thread-safe (`corAllocThreadSafe`). Pass `NULL` for `coreContextUrl` to use the embedded
 NGSI-LD core context; pass `NULL` for `downloadFn` if only inline contexts are
 needed, `NULL` for `errorFn` to have errors (a cyclic `@context`, `@import`, a
 scoped context) go unreported. `corLdCoreContext()` returns the loaded core.
@@ -103,7 +104,9 @@ CorLdContext*    corLdContextFromUrl(const char* url, CorAlloc* kaP); // uses ca
 
 `corLdContextFromTree` accepts the value of a `@context` member (string, object, or
 array) - not the document holding it - and resolves relative URLs against `baseUrl`
-(`NULL`: none);
+(`NULL`: none). It gives `NULL`, and calls the error callback, for an `@context` that JSON-LD
+does not allow: a term that is neither a string, an object nor null, a term defined
+through itself (`"a": "a:x"`), an `@context` that is a number;
 `corLdContextFromObject` parses a single context object; `corLdContextFromUrl`
 downloads (or cache-hits) a remote context.
 
@@ -127,30 +130,36 @@ bool            corLdAlreadyExpanded(const char* value);   // true if "urn:"/"ht
 
 Expansion, first match wins:
 
-1. Already an IRI (`urn:`, `http://`, `https://`) - a core term's IRI becomes its
-   short name, any other stays as it is.
-2. A `@keyword` - unchanged.
-3. `prefix:suffix` - the user context's prefix, else the core's; a core term's IRI
-   becomes its short name.
-4. The core context. **Core first:** a user context cannot redefine a core term.
-5. The user context (an array: its last context first).
-6. The core `@vocab` + the name.
+1. An IRI (`urn:`, `http://`, `https://`) or a `@keyword`: a core term's IRI becomes its
+   short name, anything else stays as it is.
+2. A name with a colon: the user term of that very name; else `prefix:suffix` with the
+   user context's prefix, else the core's. A core term's IRI becomes its short name.
+3. The core context. **Core first:** a user context cannot redefine a core term, nor a
+   core prefix (`ngsi-ld`, `geojson`).
+4. The user context (an array: its last context first).
+5. The core `@vocab` + the name.
 
-Compaction, first match wins:
+A term of the user context can be defined through others, in any order: `"speed": "ex:speed"`
+with `ex` defined later in the same object, or in a context before it in the array.
+
+Compaction is the inverse: what it gives expands to the same IRI, with the same context.
+First match wins:
 
 1. Not an IRI - unchanged.
-2. Reverse lookup in the user context (an array: its last context first).
-3. Reverse lookup in the core context, as loaded.
-4. Stripping the core `@vocab` - unless the short name it leaves is a term (user or
-   core) for another IRI.
-5. Only when step 4 was refused for that reason: a compact IRI `prefix:suffix`, the
-   longest matching prefix of the user and the core contexts, built in `kaP`.
+2. The term of the user context with that IRI (an array: its last context first) - unless
+   a later context, or the core, gives the name another meaning.
+3. The term of the core context, as loaded, with that IRI.
+4. The IRI without the core `@vocab` - unless the name it leaves means something else: a
+   term (user or core) for another IRI, a keyword, an IRI, or a compact IRI.
+5. A compact IRI `prefix:suffix`, built in `kaP`: the longest matching prefix of the user
+   context - and of the core context, if step 4 was refused.
 6. The IRI, unchanged.
 
 ### Whole-tree operations
 
 ```c
 CorLdContext*    corLdExpandTree(CorNode* treeP, CorLdContext* userContextP, CorAlloc* kaP);
+CorLdContext*    corLdExpandEntityTree(CorNode* treeP, CorLdContext* userContextP, CorAlloc* kaP);
 void            corLdCompactTree(CorNode* treeP, CorAlloc* kaP);                      // against the core context
 void            corLdCompactTreeWith(CorNode* treeP, CorLdContext* ctxP, CorAlloc* kaP); // against a specific context
 ```
@@ -159,7 +168,12 @@ Expand or compact every term in a parsed JSON tree in a single pass — the comm
 case for an NGSI-LD payload going in (`expand`) or a response going out
 (`compact`). `userContextP` `NULL` expands with the core context alone; a
 `@context` in the tree itself replaces `userContextP` for its subtree and is
-removed.
+removed. If that `@context` cannot be used, the error callback is called and the tree is
+expanded with `userContextP`.
+
+`corLdExpandEntityTree` is `corLdExpandTree` for entity data: it also replaces an array of
+one element by the element, unless the term keeps its arrays (`@container` `@list`, `@set`
+or `@language`, `@type` `@json`).
 
 ### Cache
 
@@ -171,7 +185,9 @@ int             corLdCacheReapVolatile(double now);        // drop expired volat
 void            corLdCacheSnapshot(CorAlloc* allocP, CorLdContext*** arrPP, int* nP);
 ```
 
-Thread-safe (mutex-protected). LRU eviction when full. Volatile contexts (minted so
+Thread-safe (mutex-protected). It keeps up to 100 contexts that can be downloaded again
+(kind `Cached`), and evicts the least recently used one of them; the core context and
+those of kind `Hosted` and `Implicit` stay until they are removed. Volatile contexts (minted so
 a `Link` header can reference an inline/array `@context` by URL) are not removed
 when they are fetched - identical bodies share one entry, which several requests can
 reference at once. `corLdCacheReapVolatile` removes them once `expiresAt` has
@@ -247,3 +263,19 @@ Sibling repos (one `.a` each):
 - [`corLog`](https://github.com/SEAMWARE-cor/corLog) — logging and trace levels
 
 Plus `pthread` for the cache mutex.
+
+## Unit tests
+
+```sh
+make test                  # build and run them: obj/<build>/corJsonldTest
+make test T=<text>         # only those with the text in their name (<file>.<test>)
+make test-san              # under the address and undefined-behaviour sanitizers
+make test-valgrind         # under valgrind: an error or a leak fails the test it is in
+make coverage              # the lines of each source file, and how many of them the tests ran
+make arm64-test            # built for aarch64, run under QEMU
+```
+
+The tests are in `test/`, on corBase's runner (corBase's README, "Unit tests"); `test/mocks.h`
+has the functions a test can replace. They link the sibling libraries (`../corHash`, `../corJson`,
+`../corTree`, `../corAlloc`, `../corLog`, `../corBase`), built. CI runs all of this for every pull
+request, on x86-64 and ARM, and the tests on macOS.

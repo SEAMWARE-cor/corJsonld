@@ -17,9 +17,7 @@
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTExpand
 #include "corJsonld/corLdInit.h"                       // corLdCoreContext, corLdCoreItemById
-#include "corJsonld/corLdExpand.h"                     // corLdExpand, corLdAlreadyExpanded
-#include "corJsonld/corLdPrefixExpand.h"               // corLdPrefixExpand
-#include "corHash/corHash.h"                         // corHashItemLookup
+#include "corJsonld/corLdExpand.h"                     // corLdExpand, contextItemLookup
 #include "corJsonld/corLdContextParse.h"               // corLdContextFromTree
 #include "corJsonld/corLdExpandTree.h"                 // Own interface
 
@@ -58,27 +56,14 @@ static bool vocabValueIsTerm(const char* termName)
 // coreTermIri - the IRI the core @context gives a core term (shortName), from its pristine copy
 //
 // The working core context knows no IRI of its own terms (coreContextRewriteToShort sets every id
-// to the term's name), the pristine one does. An id written as a compact IRI (ngsi-ld:Property) is
-// expanded through its prefix. A term the pristine copy lacks is returned as it is.
+// to the term's name), the pristine one does. A term the pristine copy lacks - one the application added,
+// corLdCoreTermsAdd - is returned as it is.
 //
-static char* coreTermIri(char* shortName, CorAlloc* kaP)
+static char* coreTermIri(char* shortName)
 {
-  CorLdContext* pristineP = corLdCorePristine();
+  CorLdItem* itemP = contextItemLookup(corLdCorePristine(), shortName);
 
-  if ((pristineP == NULL) || (pristineP->nameHT == NULL))
-    return shortName;
-
-  CorLdItem* itemP = (CorLdItem*) corHashItemLookup(pristineP->nameHT, shortName);
-
-  if ((itemP == NULL) || (itemP->id == NULL))
-    return shortName;
-
-  if (corLdAlreadyExpanded(itemP->id) == true)
-    return (char*) itemP->id;
-
-  char* iri = corLdPrefixExpand(pristineP, itemP->id, kaP);
-
-  return (iri != NULL) ? iri : shortName;
+  return (itemP != NULL) ? itemP->id : shortName;
 }
 
 
@@ -101,12 +86,15 @@ static char* vocabValueExpand(CorLdContext* contextP, CorLdItem* termItemP, char
     char* expanded = corLdExpand(contextP, value, kaP, NULL, &core);
 
     if ((core == true) && (expanded != NULL) && (vocabValueIsTerm(termItemP->name) == true))
-      return coreTermIri(expanded, kaP);
+      return coreTermIri(expanded);
 
     return expanded;
   }
 
   char* termP = (char*) corAlloc(kaP, ix + 1);
+  if (termP == NULL)
+    return NULL;
+
   memcpy(termP, value, ix);
   termP[ix] = 0;
 
@@ -117,6 +105,9 @@ static char* vocabValueExpand(CorLdContext* contextP, CorLdItem* termItemP, char
   int   expandedLen = strlen(expandedP);
   int   suffixLen   = strlen(&value[ix]);
   char* outP        = (char*) corAlloc(kaP, expandedLen + suffixLen + 1);
+
+  if (outP == NULL)
+    return NULL;
 
   memcpy(outP, expandedP, expandedLen);
   memcpy(&outP[expandedLen], &value[ix], suffixLen + 1);
@@ -139,7 +130,7 @@ char* corLdVocabValueExpand(CorLdContext* contextP, const char* termName, char* 
   char* expanded = corLdExpand(contextP, value, kaP, NULL, &core);
 
   if ((core == true) && (expanded != NULL) && (vocabValueIsTerm(termName) == true))
-    return coreTermIri(expanded, kaP);
+    return coreTermIri(expanded);
 
   return expanded;
 }
@@ -252,9 +243,6 @@ static void expandArray(CorNode* arrayP, CorLdContext* contextP, CorAlloc* kaP, 
 //
 static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP, int level, bool inValue, bool reduce)
 {
-  if (objectP == NULL || objectP->type != CorObject)
-    return;
-
   if (isJsonLiteral(objectP) == true)
     return;   // taken verbatim - also as an element of an array
 

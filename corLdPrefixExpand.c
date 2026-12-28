@@ -9,10 +9,10 @@
 #include <string.h>                                  // strchr, strncmp, strlen, memcpy
 
 #include "corAlloc/corAlloc.h"                       // corAlloc
-#include "corHash/corHash.h"                         // corHashItemLookup
 #include "corJsonld/CorLdItem.h"                       // CorLdItem
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdInit.h"                        // corLdCorePristine
+#include "corJsonld/corLdExpand.h"                     // contextItemLookup, KJF_CORE_TERM
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTPrefix
 #include "corJsonld/corLdPrefixExpand.h"               // Own interface
 
@@ -20,28 +20,32 @@
 
 // -----------------------------------------------------------------------------
 //
-// corLdPrefixExpand -
+// corLdNameHashN, contextItemLookupWithCode - internal (corLdExpand.c): a name looked up in several contexts is hashed once
 //
-char* corLdPrefixExpand(CorLdContext* contextP, const char* name, CorAlloc* kaP)
+extern unsigned int corLdNameHashN(const char* name, int len);
+extern CorLdItem*   contextItemLookupWithCode(CorLdContext* contextP, const char* name, unsigned int nameHash);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// prefixExpand - internal, for corLdExpand.c: the name's first colon, and the hash code of what is before it, are known
+//
+char* prefixExpand(CorLdContext* contextP, const char* name, const char* colonP, unsigned int prefixHash, CorAlloc* kaP)
 {
-  if (contextP == NULL || name == NULL)
+  size_t prefixLen = colonP - name;
+
+  if (prefixLen == 0)      // a colon first is no compact IRI (JSON-LD 1.1 API § 5.2.2, step 6)
     return NULL;
-
-  char* colonP = (char*) strchr(name, ':');
-
-  if (colonP == NULL)
-    return NULL;
-
-  int prefixLen = colonP - name;
 
   //
   // Skip real URI schemes: http:, https:, urn:
   //
-  if ((prefixLen == 4) && (strncmp(name, "http", 4) == 0))
+  if ((prefixLen == 4) && (memcmp(name, "http", 4) == 0))
     return NULL;
-  if ((prefixLen == 5) && (strncmp(name, "https", 5) == 0))
+  if ((prefixLen == 5) && (memcmp(name, "https", 5) == 0))
     return NULL;
-  if ((prefixLen == 3) && (strncmp(name, "urn", 3) == 0))
+  if ((prefixLen == 3) && (memcmp(name, "urn", 3) == 0))
     return NULL;
 
   //
@@ -51,78 +55,52 @@ char* corLdPrefixExpand(CorLdContext* contextP, const char* name, CorAlloc* kaP)
     return NULL;
 
   //
-  // Extract prefix into a local buffer
+  // Extract the prefix, into a local buffer if it fits
   //
-  char prefix[256];
+  char  prefixBuf[256];
+  char* prefix = (prefixLen < sizeof(prefixBuf)) ? prefixBuf : corAlloc(kaP, prefixLen + 1);
 
-  if (prefixLen >= (int) sizeof(prefix))
+  if (prefix == NULL)
     return NULL;
 
   memcpy(prefix, name, prefixLen);
   prefix[prefixLen] = 0;
 
-  const char* suffix = colonP + 1;
-
-  //
-  // Lookup prefix in context (handle arrays: last-to-first)
-  //
-  CorLdItem* prefixItemP = NULL;
-
-  if (contextP->isArray == true)
-  {
-    for (int ix = contextP->contexts - 1; ix >= 0; ix--)
-    {
-      if (contextP->contextV[ix] != NULL && contextP->contextV[ix]->nameHT != NULL)
-      {
-        prefixItemP = (CorLdItem*) corHashItemLookup(contextP->contextV[ix]->nameHT, prefix);
-        if (prefixItemP != NULL)
-          break;
-      }
-    }
-  }
-  else if (contextP->nameHT != NULL)
-  {
-    prefixItemP = (CorLdItem*) corHashItemLookup(contextP->nameHT, prefix);
-  }
+  const char* suffix      = colonP + 1;
+  CorLdItem*  prefixItemP = contextItemLookupWithCode(contextP, prefix, prefixHash);
 
   if ((prefixItemP == NULL) || (prefixItemP->id == NULL))   // a decoupled term is no prefix
     return NULL;
 
   //
-  // The prefix's IRI - but NOT straight off prefixItemP->id when the match came
-  // from the core context.
+  // The prefix's IRI - but NOT straight off prefixItemP->id for a term of the core context.
   //
   // coreContextRewriteToShort flattens every core item's id to its name, so the
-  // core prefix `ngsi-ld` no longer holds "https://uri.etsi.org/ngsi-ld/" - it
-  // holds "ngsi-ld". Concatenating that with the suffix ate the colon and glued
-  // the prefix NAME to it: `ngsi-ld:speed` was stored as an attribute called
-  // `ngsi-ldspeed`, with a 201 and no error.
+  // core prefix `ngsi-ld` does not hold "https://uri.etsi.org/ngsi-ld/" - it
+  // holds "ngsi-ld". The pristine core context (corLdCorePristine) has the real ids.
   //
-  // The pristine core context (corLdCorePristine) still has the real ids, so
-  // this is a plain O(1) lookup by prefix name. A real prefix IRI ends in '/',
-  // '#' or ':', so an id that does not is either flattened or not a prefix at
-  // all - and only a name the CORE defines is diverted, leaving a user term
-  // legitimately used as a prefix untouched.
+  // And a core term is a prefix only if its IRI ends as a prefix does (JSON-LD 1.1 § 4.1.5: the core is @version 1.1):
+  // ngsi-ld and geojson. "status:x" is no core term's IRI with an 'x' glued to it.
   //
   const char* prefixIri = prefixItemP->id;
 
+  if ((prefixItemP->flags & KJF_CORE_TERM) != 0)
   {
-    int         iriLen = strlen(prefixIri);
-    const char  last   = (iriLen > 0) ? prefixIri[iriLen - 1] : 0;
+    CorLdItem* cleanP = contextItemLookupWithCode(corLdCorePristine(), prefix, prefixHash);
+
+    if (cleanP == NULL)
+      return NULL;
+
+    prefixIri = cleanP->id;
+
+    const char last = prefixIri[strlen(prefixIri) - 1];
 
     if ((last != '/') && (last != '#') && (last != ':'))
-    {
-      CorLdContext* pristineP = corLdCorePristine();
-
-      if ((pristineP != NULL) && (pristineP->nameHT != NULL))
-      {
-        CorLdItem* cleanP = (CorLdItem*) corHashItemLookup(pristineP->nameHT, prefix);
-
-        if ((cleanP != NULL) && (cleanP->id != NULL))
-          prefixIri = cleanP->id;
-      }
-    }
+      return NULL;
   }
+
+  if (prefixIri[0] == '@')                                 // an alias of a keyword is no prefix
+    return NULL;
 
   //
   // Build expanded: prefix IRI + suffix
@@ -138,4 +116,20 @@ char* corLdPrefixExpand(CorLdContext* contextP, const char* name, CorAlloc* kaP)
   memcpy(result + idLen, suffix, suffixLen + 1);
 
   return result;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corLdPrefixExpand -
+//
+char* corLdPrefixExpand(CorLdContext* contextP, const char* name, CorAlloc* kaP)
+{
+  if (contextP == NULL || name == NULL)
+    return NULL;
+
+  const char* colonP = strchr(name, ':');
+
+  return (colonP != NULL) ? prefixExpand(contextP, name, colonP, corLdNameHashN(name, colonP - name), kaP) : NULL;
 }

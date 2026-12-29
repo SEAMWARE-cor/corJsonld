@@ -115,6 +115,14 @@ extern CorLdErrorFunction corLdErrorGet(void);
 
 // -----------------------------------------------------------------------------
 //
+// corLdContextFromUrlAt - internal (corLdDownload.c): corLdContextFromUrl, 'depth' downloads down
+//
+extern CorLdContext* corLdContextFromUrlAt(const char* url, CorAlloc* kaP, int depth);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // ActiveContext - the contexts processed before the one being parsed: what its compact IRIs may refer to
 //
 // An array of contexts is processed in order (JSON-LD 1.1 API, § 4.1.2): the term definitions of one may use the prefixes
@@ -616,9 +624,9 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
 
 // -----------------------------------------------------------------------------
 //
-// contextFromTree - corLdContextFromTree, with the contexts before this one
+// contextFromTree - corLdContextFromTree, with the contexts before this one, and the number of downloads around it
 //
-static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl, ActiveContext* activeP)
+static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl, ActiveContext* activeP, int depth)
 {
   if (contextNode->type == CorString)
   {
@@ -627,7 +635,7 @@ static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const 
     // and parse. 'baseUrl' is NULL for an @context that arrived inline in a request body, and
     // corLdUrlResolve then leaves the reference exactly as it is.
     //
-    return corLdContextFromUrl(corLdUrlResolve(baseUrl, contextNode->value.s, kaP), kaP);
+    return corLdContextFromUrlAt(corLdUrlResolve(baseUrl, contextNode->value.s, kaP), kaP, depth);
   }
 
   if (contextNode->type == CorObject)
@@ -674,7 +682,7 @@ static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const 
         continue;
       }
 
-      CorLdContext* elementP = contextFromTree(childP, kaP, baseUrl, &active);
+      CorLdContext* elementP = contextFromTree(childP, kaP, baseUrl, &active, depth);
 
       //
       // An element that cannot be resolved fails the whole @context. Carrying on without it
@@ -716,6 +724,17 @@ static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const 
 
 // -----------------------------------------------------------------------------
 //
+// corLdContextFromTreeAt - internal, for corLdDownload.c: corLdContextFromTree, 'depth' downloads down
+//
+CorLdContext* corLdContextFromTreeAt(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl, int depth)
+{
+  return contextFromTree(contextNode, kaP, baseUrl, NULL, depth);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corLdContextFromTree -
 //
 CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl)
@@ -723,5 +742,5 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
   if (contextNode == NULL)
     return NULL;
 
-  return contextFromTree(contextNode, kaP, baseUrl, NULL);
+  return contextFromTree(contextNode, kaP, baseUrl, NULL, 0);
 }

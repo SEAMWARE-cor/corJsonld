@@ -108,7 +108,9 @@ array) - not the document holding it - and resolves relative URLs against `baseU
 does not allow: a term that is neither a string, an object nor null, a term defined
 through itself (`"a": "a:x"`), an `@context` that is a number;
 `corLdContextFromObject` parses a single context object; `corLdContextFromUrl`
-downloads (or cache-hits) a remote context.
+downloads (or cache-hits) a remote context. A downloaded document whose `@context` is a
+string - the URL of another one - keeps its own URL and its own place in the cache. Contexts
+that refer to others by URL can be 10 levels deep.
 
 An application that serves @contexts itself (a broker's `/jsonldContexts/{id}`) registers
 `corLdSetOwnContext(fn)`: on a cache miss `corLdContextFromUrl` asks it first, and a URL

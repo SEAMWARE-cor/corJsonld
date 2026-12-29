@@ -63,17 +63,35 @@ COR_TEST(anArray)
 }
 
 
+COR_TEST(theUrlOfAnother)                                               // cached under both URLs
+{
+  testInit();
+  testWeb("http://a.org/x/c", "{'@context': '/d', 'z': 1}");
+  testWeb("http://a.org/d", "{'@context': {'a': 'http://a.org/a'}}");
+
+  CorLdContext* contextP = get("http://a.org/x/c");
+  COR_CHECK_STR(testExpand(contextP, "a"), "http://a.org/a");
+  COR_CHECK_STR(contextP->url, "http://a.org/x/c");
+  COR_CHECK(get("http://a.org/x/c") == contextP);
+  COR_CHECK_INT(testDownloads("http://a.org/x/c"), 1);
+  COR_CHECK_INT(testDownloads("http://a.org/d"), 1);
+}
+
+
 COR_TEST(cycles)
 {
   testInit();
-  testWeb("http://a.org/self", "{'@context': [{}, 'self']}");
-  testWeb("http://a.org/1", "{'@context': ['2']}");
+  testWeb("http://a.org/self", "{'@context': 'http://a.org/self'}");
+  testWeb("http://a.org/selfArray", "{'@context': [{}, 'selfArray']}");
+  testWeb("http://a.org/1", "{'@context': '2'}");
   testWeb("http://a.org/2", "{'@context': ['3']}");
-  testWeb("http://a.org/3", "{'@context': ['1']}");
+  testWeb("http://a.org/3", "{'@context': '1'}");
+  testWeb("http://a.org/4", "{'@context': ['5']}");
+  testWeb("http://a.org/5", "{'@context': ['4']}");
 
-  const char* urlV[] = { "http://a.org/self", "http://a.org/1", "http://a.org/2" };
+  const char* urlV[] = { "http://a.org/self", "http://a.org/selfArray", "http://a.org/1", "http://a.org/2", "http://a.org/4" };
 
-  for (int ix = 0; ix < 3; ix++)
+  for (int ix = 0; ix < 5; ix++)
   {
     testErrors = 0;
     COR_CHECK(get(urlV[ix]) == NULL);
@@ -91,16 +109,58 @@ COR_TEST(cycles)
 }
 
 
-COR_TEST(notAContext)
+static int endless = 0;
+
+static char* endlessDownload(const char* url, int* statusCodeP)         // every document refers to one never seen before
 {
-  const char* bodyV[] = { "", "['a", "not json", "5", "'text'", "[]", "[{'@context': {}}]", "{}", "{'a': 1}", "{'@context': 5}", "{'@context': {'a': 5}}",
-                          "{'@context': [{'a': 'http://a.org/a'}, 'http://a.org/none']}",
-                          "{'@context': {'a': 'http://a.org/a', 'b': {'@context': {}}}}" };
-  static char urlV[13][32];
+  char* body = malloc(64);
+
+  snprintf(body, 64, "{\"@context\": [\"http://a.org/%d\"]}", ++endless);
+  *statusCodeP = 200;
+  return body;
+}
+
+COR_TEST(noEnd)
+{
+  corLdInit(&testStore, NULL, endlessDownload, testError);
+  COR_CHECK(get("http://a.org/0") == NULL);
+  COR_CHECK_INT(endless, 10);
+  COR_CHECK_INT(testErrorStatus, 400);
+  COR_CHECK_STR(testErrorTitle, "Invalid @context");
+
+  corLdCleanup();
+  corLdInit(&testStore, NULL, endlessDownload, NULL);
+  COR_CHECK(get("http://a.org/0") == NULL);
+}
+
+
+COR_TEST(tenLevels)
+{
+  static char urlV[10][32];
+  static char bodyV[10][64];
 
   testInit();
+  for (int ix = 0; ix < 10; ix++)
+  {
+    snprintf(urlV[ix], sizeof(urlV[ix]), "http://a.org/%d", ix);
+    snprintf(bodyV[ix], sizeof(bodyV[ix]), (ix < 9) ? "{'@context': '%d'}" : "{'@context': {'a': 'http://a.org/a'}}", ix + 1);
+    testWeb(urlV[ix], bodyV[ix]);
+  }
+  COR_CHECK_STR(testExpand(get("http://a.org/0"), "a"), "http://a.org/a");
+}
 
-  for (int ix = 0; ix < 13; ix++)
+
+COR_TEST(notAContext)                                                   // and the store does not grow: whoever asks can ask for ever
+{
+  const char* bodyV[] = { "", "['a", "not json", "5", "'text'", "[]", "[{'@context': {}}]", "{}", "{'a': 1}", "{'@context': 5}", "{'@context': {'a': 5}}",
+                          "{'@context': [{'a': 'http://a.org/a'}, 'http://a.org/none']}", "{'@context': 'http://a.org/none'}",
+                          "{'@context': {'a': 'http://a.org/a', 'b': {'@context': {}}}}" };
+  static char urlV[14][32];
+
+  testInit();
+  unsigned long long used = testStore.bytesUsed;
+
+  for (int ix = 0; ix < 14; ix++)
   {
     snprintf(urlV[ix], sizeof(urlV[ix]), "http://a.org/%d", ix);
     testWeb(urlV[ix], bodyV[ix]);
@@ -108,6 +168,7 @@ COR_TEST(notAContext)
     COR_CHECK_INT(testDownloads(urlV[ix]), 1);
   }
 
+  COR_CHECK_INT(testStore.bytesUsed - used, 0);
   COR_CHECK_INT(corLdCacheGet()->count, 1);
   COR_CHECK_INT(corLdCacheGet()->downloadCount, 0);
 }
@@ -308,7 +369,7 @@ COR_TEST(manyThreadsOneContext)                                         // one d
   Asker askerV[16] = {};
 
   corLdInit(&testStore, NULL, slowDownload, testError);
-  testWeb("http://a.org/c", "{'@context': ['d']}");
+  testWeb("http://a.org/c", "{'@context': 'd'}");
   testWeb("http://a.org/d", "{'@context': {'a': 'http://a.org/a'}}");
   slow = 60;
 

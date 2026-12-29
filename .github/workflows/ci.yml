@@ -1,0 +1,78 @@
+#
+# CI - corJsonld built and its unit tests run: x86-64 and ARM (gcc), debug and release, under the sanitizers and
+# valgrind, with the coverage in the run's summary; and on macOS (clang). What it links
+# (corBase, corLog, corAlloc, corTree, corJson, corHash) is main's.
+#
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: corJsonld
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: corJsonld                 # -I.. and "corJsonld/<header>": the directory's name is part of the build
+
+      - name: The libraries it links
+        run: |
+          for lib in corBase corLog corAlloc corTree corJson corHash; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
+          for lib in corBase corLog corAlloc corTree corJson corHash; do make -j4 -C ../$lib all; done
+
+      - name: valgrind
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+      - name: Build - debug, release
+        run: make -j4 all && make -j4 BUILD=release all
+
+      - name: Unit tests - debug
+        run: make -j4 test
+
+      - name: Unit tests - release
+        run: make -j4 BUILD=release test
+
+      - name: Unit tests - address and undefined-behaviour sanitizers
+        run: make -j4 test-san
+
+      - name: Unit tests - valgrind
+        run: make -j4 test-valgrind
+
+      - name: Coverage
+        run: |
+          make -s -j4 coverage > coverage.txt
+          { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 coverage.txt
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: corJsonld
+
+      - name: The libraries it links
+        run: |
+          for lib in corBase corLog corAlloc corTree corJson corHash; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
+          for lib in corBase corLog corAlloc corTree corJson corHash; do make -j3 -C ../$lib EXTRA_CFLAGS=-Wno-nonportable-include-path lib$lib.a; done
+
+      - name: Unit tests
+        run: make -j3 EXTRA_CFLAGS=-Wno-nonportable-include-path test

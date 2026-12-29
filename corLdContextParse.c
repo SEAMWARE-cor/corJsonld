@@ -20,10 +20,9 @@
 #include "corJsonld/CorLdItem.h"                       // CorLdItem
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTContextParse
-#include "corJsonld/corLdPrefixExpand.h"               // corLdPrefixExpand
-#include "corJsonld/corLdInit.h"                       // CorLdErrorFunction
-#include "corJsonld/corLdDownload.h"                   // corLdIsCoreContextUrl
-#include "corJsonld/corLdDownload.h"                   // corLdContextFromUrl
+#include "corJsonld/corLdExpand.h"                     // contextItemLookup, corLdAlreadyExpanded, corLdKeywordIs
+#include "corJsonld/corLdInit.h"                       // CorLdErrorFunction, corLdCoreContext, corLdCorePristine, corLdCorePrefixes
+#include "corJsonld/corLdDownload.h"                   // corLdContextFromUrl, corLdIsCoreContextUrl
 #include "corJsonld/corLdUrlResolve.h"                 // corLdUrlResolve
 #include "corJsonld/corLdContextParse.h"               // Own interface
 
@@ -31,9 +30,9 @@
 
 // -----------------------------------------------------------------------------
 //
-// nameHashCode - djb2 hash over the short name
+// corLdNameHash - djb2 hash over the short name
 //
-static unsigned int nameHashCode(const char* name)
+unsigned int corLdNameHash(const char* name)
 {
   unsigned int hash = 5381;
 
@@ -116,6 +115,40 @@ extern CorLdErrorFunction corLdErrorGet(void);
 
 // -----------------------------------------------------------------------------
 //
+// ActiveContext - the contexts processed before the one being parsed: what its compact IRIs may refer to
+//
+// An array of contexts is processed in order (JSON-LD 1.1 API, § 4.1.2): the term definitions of one may use the prefixes
+// of those before it - in its own array, and in the arrays around that one.
+//
+typedef struct ActiveContext
+{
+  CorLdContext*          contextP;     // the array under construction: 'contexts' of it are done
+  struct ActiveContext*  outerP;
+} ActiveContext;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// activeLookup - a term of the contexts already processed, NULL if none of them defines it
+//
+static CorLdItem* activeLookup(ActiveContext* activeP, const char* name)
+{
+  CorLdItem* itemP = NULL;
+
+  while ((activeP != NULL) && (itemP == NULL))
+  {
+    itemP   = contextItemLookup(activeP->contextP, name);
+    activeP = activeP->outerP;
+  }
+
+  return itemP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // invalid - an @context member JSON-LD 1.1 does not allow (§ 9.15): 400, and NULL for the caller to return
 //
 static CorLdContext* invalid(const char* name, const char* what)
@@ -136,9 +169,176 @@ static CorLdContext* invalid(const char* name, const char* what)
 
 // -----------------------------------------------------------------------------
 //
-// corLdContextFromObject -
+// concat - two strings in one
 //
-CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const char* url)
+static char* concat(const char* a, const char* b, CorAlloc* kaP)
+{
+  size_t aLen = strlen(a);
+  size_t bLen = strlen(b);
+  char*  outP = corAlloc(kaP, aLen + bLen + 1);
+
+  if (outP != NULL)
+  {
+    memcpy(outP, a, aLen);
+    memcpy(&outP[aLen], b, bLen + 1);
+  }
+
+  return outP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// IdStatus - what itemIdExpand made of a term's IRI
+//
+typedef enum IdStatus
+{
+  IdOk,
+  IdCyclic,       // the definition refers to itself, directly or through others
+  IdNull,         // it refers to a term that is decoupled from any IRI
+  IdNoMemory
+} IdStatus;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// itemIdExpand - the IRI of a term, from what its definition says (JSON-LD 1.1 API, § 4.2.2 and § 5.2.2)
+//
+//   an IRI, a keyword     itself
+//   prefix:suffix         the prefix's IRI + the suffix; without such a prefix it is an IRI of some other scheme
+//   anything else         a term: its IRI - or else a name of the default vocabulary. That is also the IRI of a term that has
+//                         no @id, or its own name as @id
+//
+// What it refers to is expanded first, wherever in the @context it is defined: 'depth' says how many definitions led
+// here. 32 is far more than any @context uses, and the end of a definition that refers to itself.
+//
+static IdStatus itemIdExpand(CorLdContext* contextP, ActiveContext* activeP, CorLdItem* itemP, CorAlloc* kaP, int depth)
+{
+  const char* id = itemP->id;
+
+  if ((id == NULL) || (corLdAlreadyExpanded(id) == true))
+    return IdOk;
+
+  if (depth > 32)
+    return IdCyclic;
+
+  const char* colonP = strchr(&id[(id[0] != 0) ? 1 : 0], ':');      // a colon first is no prefix
+  const char* refId  = NULL;
+  CorLdItem*  refP;
+
+  if (colonP != NULL)
+  {
+    if ((colonP[1] == '/') && (colonP[2] == '/'))
+      return IdOk;
+
+    size_t prefixLen = colonP - id;
+    char*  prefix    = corAlloc(kaP, prefixLen + 1);
+
+    if (prefix == NULL)
+      return IdNoMemory;
+
+    memcpy(prefix, id, prefixLen);
+    prefix[prefixLen] = 0;
+
+    refP = (CorLdItem*) corHashItemLookup(contextP->nameHT, prefix);
+    if (refP != NULL)
+    {
+      IdStatus status = itemIdExpand(contextP, activeP, refP, kaP, depth + 1);
+
+      if (status != IdOk)
+        return status;
+    }
+    else
+      refP = activeLookup(activeP, prefix);
+
+    if (refP != NULL)
+      refId = refP->id;
+    else
+    {
+      int                    prefixes;
+      const CorLdCorePrefix* prefixV = corLdCorePrefixes(&prefixes);
+
+      for (int ix = 0; ix < prefixes; ix++)
+      {
+        if (strcmp(prefixV[ix].name, prefix) == 0)
+          refId = prefixV[ix].id;
+      }
+    }
+
+    if ((refId == NULL) || (refId[0] == '@'))      // not a prefix - an alias of a keyword is none either
+      return IdOk;
+
+    itemP->id = concat(refId, &colonP[1], kaP);
+    return (itemP->id != NULL) ? IdOk : IdNoMemory;
+  }
+
+  if (strcmp(id, itemP->name) != 0)
+  {
+    refP = (CorLdItem*) corHashItemLookup(contextP->nameHT, id);
+    if (refP != NULL)
+    {
+      IdStatus status = itemIdExpand(contextP, activeP, refP, kaP, depth + 1);
+
+      if (status != IdOk)
+        return status;
+    }
+    else
+      refP = activeLookup(activeP, id);
+
+    if (refP == NULL)
+      refP = contextItemLookup(corLdCorePristine(), id);
+
+    if (refP != NULL)
+    {
+      itemP->id = refP->id;
+      return (refP->id != NULL) ? IdOk : IdNull;
+    }
+  }
+
+  //
+  // The default vocabulary is the core context's, always - contextP's own only while contextP is the core, being loaded
+  //
+  const char* vocab = (corLdCoreVocab != NULL) ? corLdCoreVocab : contextP->vocab;
+
+  if (vocab != NULL)
+  {
+    itemP->id = concat(vocab, id, kaP);
+    if (itemP->id == NULL)
+      return IdNoMemory;
+  }
+
+  return IdOk;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corePrefixIs - is 'name' a prefix of the core context (ngsi-ld, geojson)?
+//
+static bool corePrefixIs(const char* name)
+{
+  int                    prefixes;
+  const CorLdCorePrefix* prefixV = corLdCorePrefixes(&prefixes);
+
+  for (int ix = 0; ix < prefixes; ix++)
+  {
+    if (strcmp(prefixV[ix].name, name) == 0)
+      return true;
+  }
+
+  return false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// contextFromObject - corLdContextFromObject, with the contexts before this one in its array
+//
+static CorLdContext* contextFromObject(CorNode* objectNode, CorAlloc* kaP, const char* url, ActiveContext* activeP)
 {
   CorLdContext* contextP = (CorLdContext*) corAlloc(kaP, sizeof(CorLdContext));
 
@@ -147,7 +347,7 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
 
   memset(contextP, 0, sizeof(CorLdContext));
 
-  contextP->nameHT  = corHashTableCreate(kaP, nameHashCode, nameCompare, 128);
+  contextP->nameHT  = corHashTableCreate(kaP, corLdNameHash, nameCompare, 128);
   contextP->valueHT = corHashTableCreate(kaP, corLdIriHash, valueCompare, 128);
 
   if (contextP->nameHT == NULL || contextP->valueHT == NULL)
@@ -157,6 +357,9 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
   {
     contextP->url = corAllocStrdup(kaP, url);
     contextP->id  = contextP->url;
+
+    if (contextP->url == NULL)
+      return NULL;
   }
 
   //
@@ -194,7 +397,12 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
     if (strcmp(memberP->name, "@vocab") == 0)
     {
       if (memberP->type == CorString)
+      {
         contextP->vocab = corAllocStrdup(kaP, memberP->value.s);
+
+        if (contextP->vocab == NULL)
+          return NULL;
+      }
       else if (memberP->type != CorNull)
         return invalid(memberP->name, "@vocab must be an IRI, a term, a compact IRI or null");
 
@@ -220,24 +428,49 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
     if ((memberP->type != CorString) && (memberP->type != CorNull) && (memberP->type != CorObject))
       return invalid(memberP->name, "a term definition must be an IRI, a compact IRI, a term, null or an object");
 
-    CorLdItem* itemP = (CorLdItem*) corAlloc(kaP, sizeof(CorLdItem));
-
-    if (itemP == NULL)
+    //
+    // A prefix of the core context (ngsi-ld, geojson) keeps its IRI: the core @context has absolute precedence (TS 104-175
+    // § 8.2.4). The core's other terms need no such care: every lookup of a term asks the core first.
+    //
+    if (corePrefixIs(memberP->name) == true)
     {
       memberP = memberP->next;
       continue;
     }
 
-    itemP->name = corAllocStrdup(kaP, memberP->name);
-    itemP->id   = NULL;
-    itemP->type = NULL;
+    //
+    // A name that is in the object twice: the last definition is the term's
+    //
+    CorLdItem* itemP = (CorLdItem*) corHashItemLookup(contextP->nameHT, memberP->name);
+    bool       isNew = (itemP == NULL);
+
+    if (isNew == true)
+    {
+      itemP = (CorLdItem*) corAlloc(kaP, sizeof(CorLdItem));
+
+      if (itemP == NULL)
+        return NULL;
+
+      itemP->name = corAllocStrdup(kaP, memberP->name);
+
+      if (itemP->name == NULL)
+        return NULL;
+    }
+
+    itemP->id        = NULL;
+    itemP->type      = NULL;
+    itemP->container = CorLdContainerNone;
+    itemP->flags     = 0;
+    itemP->termId    = 0;
+
+    const char* id = NULL;                       // stays NULL: the term is decoupled from any IRI
 
     if (memberP->type == CorString)
     {
       //
       // Simple mapping: "temperature": "https://..."
       //
-      itemP->id = corAllocStrdup(kaP, memberP->value.s);
+      id = memberP->value.s;
     }
     else if (memberP->type == CorNull)
     {
@@ -247,7 +480,7 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
       // on @vocab nor keeps an earlier context's definition, and expanded to nothing (corLdExpand).
       //
     }
-    else if (memberP->type == CorObject)
+    else
     {
       //
       // A scoped context - a term definition with an @context of its own - is not allowed in a user
@@ -277,16 +510,19 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
       CorNode* containerNodeP = corTreeLookup(memberP, "@container");
 
       if ((idNodeP != NULL) && (idNodeP->type == CorString))
-        itemP->id = corAllocStrdup(kaP, idNodeP->value.s);
-      else if ((idNodeP != NULL) && (idNodeP->type == CorNull))
-        itemP->id = NULL;                                 // decoupled, as "term": null
-      else if (idNodeP != NULL)
+        id = idNodeP->value.s;
+      else if (idNodeP == NULL)
+        id = itemP->name;
+      else if (idNodeP->type != CorNull)                  // null: decoupled, as "term": null
         return invalid(memberP->name, "@id must be an IRI, a compact IRI, a term, a keyword or null");
-      else
-        itemP->id = corAllocStrdup(kaP, memberP->name);
 
       if ((typeNodeP != NULL) && (typeNodeP->type == CorString))
+      {
         itemP->type = corAllocStrdup(kaP, typeNodeP->value.s);
+
+        if (itemP->type == NULL)
+          return NULL;
+      }
       else if ((typeNodeP != NULL) && (typeNodeP->type != CorNull))  // null: no type coercion
         return invalid(memberP->name, "@type must be an IRI, a compact IRI, a term, a keyword or null");
 
@@ -307,41 +543,58 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
       }
     }
 
-    corHashItemAdd(contextP->nameHT, itemP->name, itemP);
+    //
+    // An IRI that looks like a keyword and is none is no definition (JSON-LD 1.1 API § 4.2.2, step 14.2.2): the term is like
+    // one the @context does not mention
+    //
+    if ((id != NULL) && (id[0] == '@') && (corLdKeywordIs(id) == false))
+    {
+      id               = itemP->name;
+      itemP->type      = NULL;
+      itemP->container = CorLdContainerNone;
+    }
+
+    if (id != NULL)
+    {
+      itemP->id = (id == itemP->name) ? itemP->name : corAllocStrdup(kaP, id);
+
+      if (itemP->id == NULL)
+        return NULL;
+    }
+
+    if ((isNew == true) && (corHashItemAdd(contextP->nameHT, itemP->name, itemP) != 0))
+      return NULL;
+
     memberP = memberP->next;
   }
 
   //
-  // Pass 2: Expand prefix notation in id values, build valueHT
+  // Pass 2: Expand the id values, build valueHT
   //
+  // A term that the core context defines is not in valueHT: its name means the core's IRI (core terms are looked up first),
+  // so the IRI this context gives it must not be compacted to that name - it would not expand back.
+  //
+  CorLdContext* coreP = corLdCoreContext();
+
   for (int slot = 0; slot < contextP->nameHT->arraySize; slot++)
   {
-    CorHashListItem* listItemP = contextP->nameHT->array[slot];
-
-    while (listItemP != NULL)
+    for (CorHashListItem* listItemP = contextP->nameHT->array[slot]; listItemP != NULL; listItemP = listItemP->next)
     {
-      CorLdItem* itemP = (CorLdItem*) listItemP->data;
+      CorLdItem* itemP  = (CorLdItem*) listItemP->data;
+      IdStatus   status = itemIdExpand(contextP, activeP, itemP, kaP, 0);
 
-      if (itemP->id != NULL)
-      {
-        //
-        // If id is not already a full IRI, try prefix expansion
-        //
-        if ((strncmp(itemP->id, "http://", 7) != 0) &&
-            (strncmp(itemP->id, "https://", 8) != 0) &&
-            (strncmp(itemP->id, "urn:", 4) != 0) &&
-            (itemP->id[0] != '@'))
-        {
-          char* expanded = corLdPrefixExpand(contextP, itemP->id, kaP);
+      if (status == IdCyclic)
+        return invalid(itemP->name, "the definition refers to itself");
+      else if (status == IdNull)
+        return invalid(itemP->name, "its IRI is that of a term defined as null");
+      else if (status == IdNoMemory)
+        return NULL;
 
-          if (expanded != NULL)
-            itemP->id = expanded;
-        }
+      if ((itemP->id == NULL) || (contextItemLookup(coreP, itemP->name) != NULL))
+        continue;
 
-        corHashItemAdd(contextP->valueHT, itemP->id, itemP);
-      }
-
-      listItemP = listItemP->next;
+      if (corHashItemAdd(contextP->valueHT, itemP->id, itemP) != 0)
+        return NULL;
     }
   }
 
@@ -352,13 +605,21 @@ CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const c
 
 // -----------------------------------------------------------------------------
 //
-// corLdContextFromTree -
+// corLdContextFromObject -
 //
-CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl)
+CorLdContext* corLdContextFromObject(CorNode* objectNode, CorAlloc* kaP, const char* url)
 {
-  if (contextNode == NULL)
-    return NULL;
+  return contextFromObject(objectNode, kaP, url, NULL);
+}
 
+
+
+// -----------------------------------------------------------------------------
+//
+// contextFromTree - corLdContextFromTree, with the contexts before this one
+//
+static CorLdContext* contextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl, ActiveContext* activeP)
+{
   if (contextNode->type == CorString)
   {
     //
@@ -374,7 +635,7 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
     //
     // Inline context object
     //
-    return corLdContextFromObject(contextNode, kaP, NULL);
+    return contextFromObject(contextNode, kaP, NULL, activeP);
   }
 
   if (contextNode->type == CorArray)
@@ -394,13 +655,12 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
 
     memset(contextP, 0, sizeof(CorLdContext));
     contextP->isArray  = true;
-    contextP->contexts = count;
     contextP->contextV = (CorLdContext**) corAlloc(kaP, count * sizeof(CorLdContext*));
 
     if (contextP->contextV == NULL)
       return NULL;
 
-    int ix = 0;
+    ActiveContext active = { contextP, activeP };
 
     for (CorNode* childP = contextNode->value.head; childP != NULL; childP = childP->next)
     {
@@ -409,11 +669,12 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
       //
       if (childP->type == CorNull)
       {
-        ix = 0;
+        contextP->contexts = 0;
+        active.outerP      = NULL;
         continue;
       }
 
-      contextP->contextV[ix] = corLdContextFromTree(childP, kaP, baseUrl);
+      CorLdContext* elementP = contextFromTree(childP, kaP, baseUrl, &active);
 
       //
       // An element that cannot be resolved fails the whole @context. Carrying on without it
@@ -421,13 +682,13 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
       // would be accepted with the Entity stored under the wrong Attribute names.
       // TS 104-176 clause 6: LdContextNotAvailable, 504 - raised by the caller.
       //
-      if (contextP->contextV[ix] == NULL)
+      if (elementP == NULL)
         return NULL;
 
-      ix += 1;
+      contextP->contextV[contextP->contexts] = elementP;
+      contextP->contexts += 1;
     }
 
-    contextP->contexts = ix;
     return contextP;
   }
 
@@ -442,8 +703,25 @@ CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const ch
     memset(&empty, 0, sizeof(empty));
     empty.type = CorObject;
 
-    return corLdContextFromObject(&empty, kaP, NULL);
+    return contextFromObject(&empty, kaP, NULL, NULL);
   }
 
-  return NULL;
+  //
+  // Anything else is no @context (JSON-LD 1.1 API § 4.1.2, step 5.3: 'invalid local context')
+  //
+  return invalid("@context", "an @context must be an IRI, an object, an array of these, or null");
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corLdContextFromTree -
+//
+CorLdContext* corLdContextFromTree(CorNode* contextNode, CorAlloc* kaP, const char* baseUrl)
+{
+  if (contextNode == NULL)
+    return NULL;
+
+  return contextFromTree(contextNode, kaP, baseUrl, NULL);
 }

@@ -30,21 +30,26 @@
 
 // -----------------------------------------------------------------------------
 //
+// corLdCoreUrlGet - defined in corLdInit.c
+//
+extern const char* corLdCoreUrlGet(void);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // isOlderNgsildCoreUrl -
 //
 // True when `url` matches a known NGSI-LD core context URL that is NOT
-// the broker's configured core. Older core versions (v1.0–v1.8) are
+// the broker's configured core. The other versions of the core are
 // recognised by URL prefix; the broker treats them as no-ops for
-// expansion while still caching the body for GET /jsonldContexts/{id}.
+// expansion while still caching the URL for GET /jsonldContexts/{id}.
 //
 static bool isOlderNgsildCoreUrl(const char* url)
 {
-  if (url == NULL)
-    return false;
-
   // The broker's configured core runs through the normal path (it gets
   // coreContextRewriteToShort applied at corLdInit time).
-  if (strcmp(url, CORLD_CORE_CONTEXT_URL) == 0)
+  if (strcmp(url, corLdCoreUrlGet()) == 0)
     return false;
 
   // Canonical etsi.org core URLs accepted as the older-core no-op:
@@ -96,7 +101,7 @@ bool corLdIsCoreContextUrl(const char* url)
   if (coreP != NULL && coreP->url != NULL && strcmp(url, coreP->url) == 0)
     return true;
 
-  if (strcmp(url, CORLD_CORE_CONTEXT_URL) == 0)
+  if (strcmp(url, corLdCoreUrlGet()) == 0)
     return true;
 
   return isOlderNgsildCoreUrl(url);
@@ -143,18 +148,96 @@ void corLdSetOwnContext(CorLdOwnContextFunction fn)
 
 // -----------------------------------------------------------------------------
 //
+// contextDownload - download an @context document and build its context, in storeP
+//
+// The caller has claimed the URL (corLdCacheDownloadingAdd), and gives it back.
+//
+static CorLdContext* contextDownload(const char* url, CorAlloc* storeP, CorAlloc* kaP)
+{
+  CorLdDownloadFunction downloadFn = corLdDownloadGet();
+
+  if (downloadFn == NULL)
+    return NULL;
+
+  int   statusCode = 0;
+  char* body       = downloadFn(url, &statusCode);
+
+  if (body == NULL)
+    return NULL;
+
+  if (statusCode != 200)
+  {
+    free(body);
+    return NULL;
+  }
+
+  //
+  // corJsonParse is destructive: a copy of the body as downloaded, for GET /jsonldContexts/{id}
+  //
+  char*         bodyCopy   = corAllocStrdup(storeP, body);
+  CorLdContext* contextP   = NULL;
+  CorJson       corJson;
+  CorJson*      corJsonP   = corJsonCreate(&corJson, kaP);
+  CorNode*      documentP  = corJsonParse(corJsonP, body);
+  CorNode*      atContextP = (documentP != NULL) ? corTreeLookup(documentP, "@context") : NULL;
+
+  if ((atContextP != NULL) && (atContextP->type == CorString))
+  {
+    //
+    // The URL of another @context, relative to that of this one: follow it
+    //
+    corLdCacheDownloadingRemove(url);
+
+    const char* redirectUrl = corLdUrlResolve(url, atContextP->value.s, kaP);
+
+    free(body);
+    return corLdContextFromUrl(redirectUrl, kaP);
+  }
+
+  if (atContextP != NULL)
+    contextP = (atContextP->type == CorObject) ? corLdContextFromObject(atContextP, storeP, url) : corLdContextFromTree(atContextP, storeP, url);
+
+  if (contextP != NULL)
+  {
+    if (contextP->url == NULL)
+      contextP->url = corAllocStrdup(storeP, url);
+
+    contextP->id   = contextP->url;
+    contextP->body = bodyCopy;
+
+    //
+    // A context downloaded via URL is Cached (§ 13.1: "contexts that
+    // have been cached as a side effect of processing API operations").
+    // ImplicitlyCreated is reserved for inline-object @contexts the
+    // broker wraps and assigns its own URL — those flows set kind on
+    // their own.
+    //
+    contextP->kind = CorLdKindCached;
+
+    corLdCacheInsert(contextP);
+  }
+
+  free(body);
+
+  return contextP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corLdContextFromUrl -
 //
 CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
 {
+  if (url == NULL)
+    return NULL;
+
   //
   // Cached contexts need to outlive the request — each request arena gets
   // reset/reused, so storing CorLdContext pointers that reference request-
   // scoped memory leaves the cache with dangling fields. Use the
   // process-lifetime cache allocator for anything that will be inserted.
-  // The caller's kaP is still used locally to build the parse tree (freed
-  // when the arena resets; we only need it long enough to populate the
-  // CorLdContext).
   //
   extern CorLdContextCache* corLdCacheGet(void);
   CorAlloc* storeP = corLdCacheGet()->kaP;
@@ -208,7 +291,23 @@ CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
   //
   // Step 2: Check if another thread is downloading this URL
   //
-  int downloadState = corLdCacheDownloadingAdd(url);
+  // If so, look in the cache until it lands. If that download fails, the URL is no longer taken, and this thread downloads
+  // it itself.
+  //
+  int downloadState;
+  int tries = 0;
+
+  while ((downloadState = corLdCacheDownloadingAdd(url)) == CORLD_DOWNLOAD_OTHER)
+  {
+    if (++tries > 150)
+      return NULL;
+
+    corLdSleepMs(20);                         // a sleep that yields, on coroutines (corLdConcurrencySet)
+
+    contextP = corLdCacheLookup(url);
+    if (contextP != NULL)
+      return contextP;
+  }
 
   //
   // A cyclic @context - this very thread is already downloading this URL, and has
@@ -235,138 +334,16 @@ CorLdContext* corLdContextFromUrl(const char* url, CorAlloc* kaP)
     return NULL;
   }
 
-  if (downloadState == CORLD_DOWNLOAD_OTHER)
-  {
-    //
-    // Another thread is downloading it - poll the cache until it lands.
-    //
-    for (int tries = 0; tries < 150; tries++)
-    {
-      corLdSleepMs(20);                       // a sleep that yields, on coroutines (corLdConcurrencySet)
-
-      contextP = corLdCacheLookup(url);
-      if (contextP != NULL)
-        return contextP;
-    }
-
-    return NULL;
-  }
-
   //
-  // Step 3: Download via callback
+  // Step 3: Download it - unless another thread did, between the look in the cache and the claim of the URL
   //
-  CorLdDownloadFunction downloadFn = corLdDownloadGet();
+  contextP = corLdCacheLookup(url);
 
-  if (downloadFn == NULL)
-  {
-    corLdCacheDownloadingRemove(url);
-    return NULL;
-  }
+  if (contextP == NULL)
+    contextP = contextDownload(url, storeP, kaP);
 
-  int   statusCode = 0;
-  char* body       = downloadFn(url, &statusCode);
-
-  if (body == NULL || statusCode != 200)
-  {
-    if (body != NULL)
-      free(body);
-    corLdCacheDownloadingRemove(url);
-    return NULL;
-  }
-
-  //
-  // Preserve the downloaded body for GET /jsonldContexts/{id}.
-  // corJsonParse is destructive — capture a pristine copy in the long-lived
-  // cache allocator before parsing.
-  //
-  char* bodyCopy = corAllocStrdup(storeP, body);
-
-  //
-  // Step 4: Parse the JSON body
-  //
-  // The parse tree is only needed while we build the CorLdContext; the
-  // caller's kaP (request arena) is fine for that.
-  //
-  CorJson corJson;
-  CorJson* corJsonP = corJsonCreate(&corJson, kaP);
-
-  CorNode* responseP = corJsonParse(corJsonP, body);
-
-  if (responseP == NULL)
-  {
-    free(body);
-    corLdCacheDownloadingRemove(url);
-    return NULL;
-  }
-
-  //
-  // Step 5: Find @context in the parsed tree
-  //
-  CorNode* atContextP = corTreeLookup(responseP, "@context");
-
-  if (atContextP == NULL)
-  {
-    free(body);
-    corLdCacheDownloadingRemove(url);
-    return NULL;
-  }
-
-  //
-  // Step 6: Build context from @context node
-  //
-  contextP = NULL;
-
-  if (atContextP->type == CorObject)
-  {
-    contextP = corLdContextFromObject(atContextP, storeP, url);
-  }
-  else if (atContextP->type == CorArray)
-  {
-    contextP = corLdContextFromTree(atContextP, storeP, url);
-
-    if (contextP != NULL)
-      contextP->url = corAllocStrdup(storeP, url);
-  }
-  else if (atContextP->type == CorString)
-  {
-    //
-    // Redirect: @context is a URL string - follow it
-    //
-    corLdCacheDownloadingRemove(url);
-
-    //
-    // The string is an IRI reference and may be relative - it resolves against the URL this very
-    // @context was downloaded from
-    //
-    const char* redirectUrl = corLdUrlResolve(url, atContextP->value.s, kaP);
-
-    free(body);
-    return corLdContextFromUrl(redirectUrl, kaP);
-  }
-
-  //
-  // Step 7: Cache the result
-  //
-  // A context downloaded via URL is Cached (§ 13.1: "contexts that
-  // have been cached as a side effect of processing API operations").
-  // ImplicitlyCreated is reserved for inline-object @contexts the
-  // broker wraps and assigns its own URL — those flows set kind on
-  // their own.
-  //
-  if (contextP != NULL)
-  {
-    if (contextP->url == NULL)
-      contextP->url = corAllocStrdup(storeP, url);
-
-    if (contextP->body == NULL)
-      contextP->body = bodyCopy;
-
-    contextP->kind = CorLdKindCached;
-
-    corLdCacheInsert(contextP);
-  }
-
-  free(body);
   corLdCacheDownloadingRemove(url);
+
   return contextP;
 }
+

@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include <stdbool.h>                                 // bool, true, false
-#include <string.h>                                  // strncmp, strchr, strlen
+#include <string.h>                                  // strcmp, strlen, memcpy
 
 #include "corAlloc/corAlloc.h"                       // corAlloc
 #include "corAlloc/corAllocStrdup.h"                 // corAllocStrdup
@@ -17,7 +17,6 @@
 #include "corJsonld/CorLdItem.h"                       // CorLdItem
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdTraceLevels.h"                // CorLdTExpand
-#include "corJsonld/corLdPrefixExpand.h"               // corLdPrefixExpand
 #include "corJsonld/corLdInit.h"                       // corLdCoreContext
 #include "corJsonld/corLdExpand.h"                     // Own interface
 
@@ -139,12 +138,41 @@ bool corLdAlreadyExpanded(const char* value)
 
 // -----------------------------------------------------------------------------
 //
-// contextItemLookup - lookup a term by short name (handles array contexts).
+// corLdNameHash - internal (corLdContextParse.c): the hash code of a name in a context's nameHT
 //
-// Used internally by corLdExpand and externally by corLdCompactTree (which
-// needs to consult @container before recursing into a term's value).
+extern unsigned int corLdNameHash(const char* name);
+
+
+
+// -----------------------------------------------------------------------------
 //
-CorLdItem* contextItemLookup(CorLdContext* contextP, const char* name)
+// prefixExpand - internal (corLdPrefixExpand.c): corLdPrefixExpand, for a name whose colon has been found
+//
+extern char* prefixExpand(CorLdContext* contextP, const char* name, const char* colonP, unsigned int prefixHash, CorAlloc* kaP);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corLdNameHashN - corLdNameHash of the first len characters of name
+//
+unsigned int corLdNameHashN(const char* name, int len)
+{
+  unsigned int hash = 5381;
+
+  for (int ix = 0; ix < len; ix++)
+    hash = hash * 33 + (unsigned char) name[ix];
+
+  return hash;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// contextItemLookupWithCode - contextItemLookup, for a name whose hash code is known: it is the same for every context
+//
+CorLdItem* contextItemLookupWithCode(CorLdContext* contextP, const char* name, unsigned int nameHash)
 {
   if (contextP == NULL)
     return NULL;
@@ -161,7 +189,7 @@ CorLdItem* contextItemLookup(CorLdContext* contextP, const char* name)
     //
     for (int ix = contextP->contexts - 1; ix >= 0; ix--)
     {
-      CorLdItem* itemP = contextItemLookup(contextP->contextV[ix], name);
+      CorLdItem* itemP = contextItemLookupWithCode(contextP->contextV[ix], name, nameHash);
 
       if (itemP != NULL)
         return itemP;
@@ -170,10 +198,21 @@ CorLdItem* contextItemLookup(CorLdContext* contextP, const char* name)
     return NULL;
   }
 
-  if (contextP->nameHT == NULL)
-    return NULL;
+  return (CorLdItem*) corHashItemLookupWithCode(contextP->nameHT, name, nameHash);
+}
 
-  return (CorLdItem*) corHashItemLookup(contextP->nameHT, name);
+
+
+// -----------------------------------------------------------------------------
+//
+// contextItemLookup - lookup a term by short name (handles array contexts).
+//
+// Used internally by corLdExpand and externally by corLdCompactTree (which
+// needs to consult @container before recursing into a term's value).
+//
+CorLdItem* contextItemLookup(CorLdContext* contextP, const char* name)
+{
+  return (contextP != NULL) ? contextItemLookupWithCode(contextP, name, corLdNameHash(name)) : NULL;
 }
 
 
@@ -251,7 +290,7 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
     return NULL;
 
   //
-  // Step 1: Already expanded (urn:/http:/https:/)
+  // Step 1: Already expanded (urn:/http:/https:/), or a JSON-LD keyword (@...)
   //
   // ... but a CORE term may arrive in either spelling. After JSON-LD expansion
   // `observedAt` and `https://uri.etsi.org/ngsi-ld/observedAt` are the same
@@ -292,24 +331,42 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
   }
 
   //
-  // Step 2: JSON-LD keyword (starts with @)
+  // The hash code of the name, once for every context's nameHT (one hash function, corLdNameHash) - and on the way to it, the
+  // first colon and the hash code of what is before that
   //
-  if (name[0] == '@')
-    return (char*) name;
+  unsigned int nameHash   = 5381;
+  unsigned int prefixHash = 0;
+  const char*  colonP     = NULL;
 
-  //
-  // Step 3: Prefix notation (contains ':')
-  //
-  if (strchr(name, ':') != NULL)
+  for (const char* p = name; *p != 0; p++)
   {
-    char* expanded = corLdPrefixExpand(contextP, name, kaP);
+    if ((*p == ':') && (colonP == NULL))
+    {
+      colonP     = p;
+      prefixHash = nameHash;
+    }
 
-    if (expanded == NULL)
+    nameHash = nameHash * 33 + (unsigned char) *p;
+  }
+
+  //
+  // Step 2: Prefix notation (contains ':')
+  //
+  if (colonP != NULL)
+  {
+    //
+    // A term may have such a name - "ex:speed": { "@type": "@vocab" } - and then it is the term that counts (JSON-LD 1.1 API
+    // § 5.2.2, step 4): it has the IRI, and the type coercion. Decoupled from any IRI: left to step 4.
+    //
+    CorLdItem* termP    = contextItemLookupWithCode(contextP, name, nameHash);
+    char*      expanded = (termP != NULL) ? termP->id : prefixExpand(contextP, name, colonP, prefixHash, kaP);
+
+    if (termP == NULL && expanded == NULL)
     {
       //
       // Try core context prefix expansion
       //
-      expanded = corLdPrefixExpand(corLdCoreContext(), name, kaP);
+      expanded = prefixExpand(corLdCoreContext(), name, colonP, prefixHash, kaP);
 
       if ((expanded != NULL) && (coreContextP != NULL))
         *coreContextP = true;
@@ -339,19 +396,22 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
         return (char*) coreItemP->name;
       }
 
+      if (itemPP != NULL)
+        *itemPP = termP;
+
       return expanded;
     }
   }
 
   //
-  // Step 4: NGSI-LD invariant — core wins. The conceptual chain is
+  // Step 3: NGSI-LD invariant — core wins. The conceptual chain is
   // [user..., core]; the reverse-iterating walk starts at core, so a user
   // context can never shadow a core term (id, type, entities, notification,
   // ...). With coreContextRewriteToShort, core items return their short
   // name as id, so this step naturally produces the short form for any
   // core term.
   //
-  CorLdItem* itemP = contextItemLookup(corLdCoreContext(), name);
+  CorLdItem* itemP = contextItemLookupWithCode(corLdCoreContext(), name, nameHash);
   if (itemP != NULL)
   {
     if (itemPP != NULL)
@@ -364,7 +424,7 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
   }
 
   //
-  // Step 5: Lookup in the user context (reverse-iterated by
+  // Step 4: Lookup in the user context (reverse-iterated by
   // contextItemLookup for arrays). Only reached when core has nothing.
   //
   //
@@ -372,7 +432,7 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
   // @vocab-expanded. Nothing is stored under a bare name, so a lookup by it matches nothing; the tree
   // expander sees the item's NULL id and drops the member (JSON-LD 1.1 API § 5.1.2, step 13.3).
   //
-  itemP = contextItemLookup(contextP, name);
+  itemP = contextItemLookupWithCode(contextP, name, nameHash);
   if (itemP != NULL)
   {
     if (itemPP != NULL)
@@ -382,7 +442,7 @@ static char* expandName(CorLdContext* contextP, const char* name, CorAlloc* kaP,
   }
 
   //
-  // Step 6: @vocab fallback. Per JSON-LD: every term that's not a JSON-LD
+  // Step 5: @vocab fallback. Per JSON-LD: every term that's not a JSON-LD
   // keyword and not already an absolute IRI MUST be expanded. If no
   // context defines the term explicitly, the active context's @vocab is
   // used. NGSI-LD's invariant (and ours) is stronger: only the broker's

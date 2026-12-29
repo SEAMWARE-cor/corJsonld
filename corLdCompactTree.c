@@ -118,6 +118,9 @@ static void compactObject(CorNode* objectP, CorLdContext* coreP, int level, CorA
     //   in : "json": { "https://uri.etsi.org/ngsi-ld/default-context/foo": 1 }
     //   out: "json": { "foo": 1 }
     //
+    // The same for every term the context types @json: the expansion leaves its value as it is, so there is nothing
+    // to compact in it.
+    //
     // ⚠️ NOT extended to VK_VALUE, although corLdExpandTree lists it and the
     // symmetry is tempting. A Property's value reaches expansion in two shapes
     // and only one of them is recognisable there: in NORMALIZED input the
@@ -137,7 +140,8 @@ static void compactObject(CorNode* objectP, CorLdContext* coreP, int level, CorA
     int  vk         = (termItemP != NULL) ? KJF_VK_ID(termItemP->flags) : KJF_VK_NONE;
     bool opaqueKeys = (termItemP != NULL &&
                        ((termItemP->container & CORLD_CONTAINER_OPAQUE_KEYS) != 0 ||
-                        vk == KJF_VK_JSON));
+                        vk == KJF_VK_JSON ||
+                        ((termItemP->type != NULL) && (strcmp(termItemP->type, "@json") == 0))));
 
     //
     // For "type" fields at entity level, also compact the string value (e.g. full URI -> "Vehicle")

@@ -24,7 +24,8 @@
 // core context alone. Core terms win either way (corLdExpand). If the tree carries its own @context (root for an
 // object body, per-element for a batch array — both per TS 104-176 § 6.2.4), it
 // overrides userContextP for that subtree only and is stripped after
-// use.
+// use. If it cannot be used (corLdContextFromTree gives NULL), the error is reported to corLdInit's errorFn
+// and userContextP is used instead: a caller that must refuse such a body looks at that first.
 //
 // Returns the effective top-level context (the tree's own @context if
 // present, else userContextP unchanged). Callers parsing a request body

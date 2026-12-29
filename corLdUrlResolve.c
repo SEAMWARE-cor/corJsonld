@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include <stdbool.h>                                 // bool, true, false
-#include <string.h>                                  // strstr, strchr, strrchr, strlen, memcpy, strncmp
+#include <string.h>                                  // strstr, strcspn, strlen, memcpy, memmove
 #include <ctype.h>                                   // isalpha, isalnum
 
 #include "corAlloc/CorAlloc.h"                       // CorAlloc
@@ -25,7 +25,7 @@
 //
 static bool urlIsAbsolute(const char* ref)
 {
-  if (isalpha(*ref) == 0)
+  if (isalpha((unsigned char) *ref) == 0)
     return false;
 
   for (const char* sP = &ref[1]; *sP != 0; sP++)
@@ -33,11 +33,55 @@ static bool urlIsAbsolute(const char* ref)
     if (*sP == ':')
       return true;
 
-    if ((isalnum(*sP) == 0) && (*sP != '+') && (*sP != '-') && (*sP != '.'))
+    if ((isalnum((unsigned char) *sP) == 0) && (*sP != '+') && (*sP != '-') && (*sP != '.'))
       return false;
   }
 
   return false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// dotSegmentsRemove - RFC 3986 § 5.2.4, in place: the '.' and '..' segments of a path that starts with '/'
+//
+// Returns the length of what is left.
+//
+static int dotSegmentsRemove(char* path, int len)
+{
+  int in  = 0;
+  int out = 0;
+
+  while (in < len)
+  {
+    int end = in + 1;                                             // The segment: path[in] is its '/', path[end] the next one
+
+    while ((end < len) && (path[end] != '/'))
+      ++end;
+
+    int  segmentLen = end - in - 1;
+    bool dot        = (segmentLen == 1) && (path[in + 1] == '.');
+    bool dotDot     = (segmentLen == 2) && (path[in + 1] == '.') && (path[in + 2] == '.');
+
+    if (dotDot == true)
+    {
+      while ((out > 0) && (path[--out] != '/'))                   // Back over the last segment kept, its '/' included
+        ;
+    }
+
+    if ((dot == false) && (dotDot == false))
+    {
+      memmove(&path[out], &path[in], end - in);
+      out += end - in;
+    }
+    else if (end == len)                                          // "/a/." and "/a/.." are directories: the '/' stays
+      path[out++] = '/';
+
+    in = end;
+  }
+
+  return out;
 }
 
 
@@ -69,42 +113,26 @@ const char* corLdUrlResolve(const char* base, const char* ref, CorAlloc* kaP)
 
   authorityP = &authorityP[3];
 
-  const char* pathP = strchr(authorityP, '/');   // Start of the path inside 'base'
-  const char* endP;                              // What to keep of 'base'
+  //
+  // What the base has: scheme://authority, path, ?query (its fragment never counts)
+  //
+  const char* pathP  = &authorityP[strcspn(authorityP, "/?#")];
+  const char* queryP = &pathP[strcspn(pathP, "?#")];
+  const char* endP;                                // What to keep of 'base', up to here
 
-  if (ref[0] == '/')
+  if ((ref[0] == '/') && (ref[1] == '/'))          // "//host/path" - keep only "scheme:"
+    endP = &authorityP[-2];
+  else if (ref[0] == '/')                          // "/path" - keep "scheme://authority"
+    endP = pathP;
+  else if (ref[0] == '?')                          // "?query" - keep the entire path
+    endP = queryP;
+  else if (ref[0] == '#')                          // "#fragment" - keep the path and the query
+    endP = &queryP[strcspn(queryP, "#")];
+  else                                             // Relative path - keep everything up to the last '/' of the path
   {
-    if (ref[1] == '/')                           // "//host/path" - keep only "scheme:"
-      endP = &strstr(base, "://")[1];
-    else                                         // "/path" - keep "scheme://authority"
-      endP = (pathP != NULL)? pathP : &base[strlen(base)];
-  }
-  else                                           // Relative path - keep everything up to the last '/'
-  {
-    const char* slashP = (pathP != NULL)? strrchr(pathP, '/') : NULL;
-
-    endP = (slashP != NULL)? &slashP[1] : &base[strlen(base)];
-
-    //
-    // Collapse the dot-segments of the reference (RFC 3986 § 5.2.4)
-    //
-    while (true)
-    {
-      if (strncmp(ref, "./", 2) == 0)
-        ref = &ref[2];
-      else if ((strncmp(ref, "../", 3) == 0) && (slashP != NULL) && (endP > &pathP[1]))
-      {
-        const char* upP = endP - 1;                   // Step onto the trailing '/' ...
-
-        while ((upP > pathP) && (upP[-1] != '/'))     // ... and back to the one before it
-          upP -= 1;
-
-        endP = upP;
-        ref  = &ref[3];
-      }
-      else
-        break;
-    }
+    endP = queryP;
+    while ((endP > pathP) && (endP[-1] != '/'))
+      --endP;
   }
 
   int   baseLen = endP - base;
@@ -116,11 +144,26 @@ const char* corLdUrlResolve(const char* base, const char* ref, CorAlloc* kaP)
 
   memcpy(urlP, base, baseLen);
 
-  if ((baseLen > 0) && (urlP[baseLen - 1] != '/') && (ref[0] != '/'))
+  if ((endP == pathP) && (ref[0] != '/') && (ref[0] != '?') && (ref[0] != '#'))   // A base without a path
     urlP[baseLen++] = '/';
 
-  memcpy(&urlP[baseLen], ref, refLen);
-  urlP[baseLen + refLen] = 0;
+  memcpy(&urlP[baseLen], ref, refLen + 1);
+
+  //
+  // The dot segments, of the path only
+  //
+  if ((ref[0] != '?') && (ref[0] != '#'))
+  {
+    char* resultPathP = strstr(urlP, "://");
+
+    resultPathP = &resultPathP[3];
+    resultPathP = &resultPathP[strcspn(resultPathP, "/?#")];
+
+    int   pathLen = strcspn(resultPathP, "?#");
+    char* restP   = &resultPathP[pathLen];
+
+    memmove(&resultPathP[dotSegmentsRemove(resultPathP, pathLen)], restP, strlen(restP) + 1);
+  }
 
   return urlP;
 }

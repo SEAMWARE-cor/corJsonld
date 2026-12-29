@@ -8,7 +8,6 @@
 //
 #include <string.h>                                  // strchr, strncmp, strlen, memcpy
 
-#include "corHash/corHash.h"                         // corHashItemLookup
 #include "corJsonld/CorLdItem.h"                       // CorLdItem
 #include "corJsonld/CorLdContext.h"                     // CorLdContext
 #include "corJsonld/corLdInit.h"                        // corLdCoreContext, corLdCorePristine, corLdCoreItemByIri
@@ -30,16 +29,14 @@ static CorLdItem* compactIriLookup(const char* name, const char* colonP)
 {
   int prefixLen = colonP - name;
 
+  if (prefixLen == 0)
+    return NULL;
+
   if ((prefixLen == 4) && (strncmp(name, "http", 4) == 0))   return NULL;
   if ((prefixLen == 5) && (strncmp(name, "https", 5) == 0))  return NULL;
   if ((prefixLen == 3) && (strncmp(name, "urn", 3) == 0))    return NULL;
 
   if ((colonP[1] == '/') && (colonP[2] == '/'))
-    return NULL;
-
-  CorLdContext* pristineP = corLdCorePristine();
-
-  if ((pristineP == NULL) || (pristineP->nameHT == NULL))
     return NULL;
 
   char prefix[256];
@@ -50,13 +47,17 @@ static CorLdItem* compactIriLookup(const char* name, const char* colonP)
   memcpy(prefix, name, prefixLen);
   prefix[prefixLen] = 0;
 
-  CorLdItem* prefixItemP = (CorLdItem*) corHashItemLookup(pristineP->nameHT, prefix);
+  CorLdItem* prefixItemP = contextItemLookup(corLdCorePristine(), prefix);
 
   if ((prefixItemP == NULL) || (prefixItemP->id == NULL))
     return NULL;
 
   const char* suffix    = colonP + 1;
   int         idLen     = strlen(prefixItemP->id);
+  char        last      = prefixItemP->id[idLen - 1];
+
+  if ((last != '/') && (last != '#') && (last != ':'))
+    return NULL;   // "entity:Id" - entity is a term, not a prefix
   int         suffixLen = strlen(suffix);
   char        iri[512];
 

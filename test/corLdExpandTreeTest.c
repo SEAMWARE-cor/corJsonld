@@ -80,6 +80,17 @@ COR_TEST(flagsAndTermIds)
   COR_CHECK_INT(nodeP->next->flags, 0);
   COR_CHECK_INT(KJF_VK_ID(lastP->flags), KJF_VK_VALUE);
 
+  // A name the user's context gives a core IRI, in any of the core's namespaces: stamped "no core term" by the parser, to be looked up again
+  CorLdContext* contextP = testContext("{'a': 'Polygon', 'b': 'ngsi-ld:speed', 'c': 'http://a.org/c'}");
+  nodeP = testTree("{'a': 1, 'b': 1, 'c': 1}");
+  for (CorNode* memberP = nodeP->value.head; memberP != NULL; memberP = memberP->next)
+    memberP->termId = 0x8000;
+  corLdExpandTree(nodeP, contextP, &testArena);
+  COR_CHECK_STR(nodeP->value.head->name, "https://purl.org/geojson/vocab#Polygon");
+  COR_CHECK_INT(nodeP->value.head->termId, 0);
+  COR_CHECK_INT(nodeP->value.head->next->termId, 0);
+  COR_CHECK_INT(nodeP->value.tail->termId, 0x8000);
+
   nodeP         = testTree("{'whatever': {'speed': 1}}");               // the parser has set the id: the name is not looked at
   nodeP->value.head->termId = id;
   corLdExpandTree(nodeP, NULL, &testArena);

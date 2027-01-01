@@ -13,6 +13,7 @@
 
 #include <pthread.h>                                 // pthread_mutex_init, pthread_mutex_destroy
 
+#include "corBase/corMemory.h"                        // corMalloc
 #include "corLog/corLog.h"                            // COR_E
 #include "corTree/CorNode.h"                         // CorNode
 #include "corJson/corJsonParse.h"                    // corJsonParse
@@ -640,7 +641,7 @@ static CorLdContext* coreContextFromEmbedded(CorAlloc* kaP)
   //
   // A copy, because corJsonParse is destructive
   //
-  char* body = (char*) malloc(sizeof(corLdCoreContextBody));
+  char* body = (char*) corMalloc(sizeof(corLdCoreContextBody));
 
   if (body == NULL)
     return NULL;

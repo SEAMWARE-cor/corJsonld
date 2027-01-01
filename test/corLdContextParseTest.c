@@ -235,6 +235,32 @@ COR_TEST(theContextsBeforeInTheArray)                                   // JSON-
 }
 
 
+COR_TEST(coreContextInTheArray)                                         // a definition that refers to the core's terms and prefixes: the same
+{                                                                       // IRIs wherever the core context is in the array, or if it is not
+  testInit();
+  const char* core = "'https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld'";
+  const char* defs = "{'a': 'Property', 'b': 'ngsi-ld:speed', 'c': 'value', 'd': {'@id': 'geojson:Point'}, 'e': 'status:x'}";
+  const char* fmtV[] = { NULL, "[%2$s, %1$s]", "[%1$s, %2$s]", "[[%2$s], %1$s]", "[%2$s, [%1$s]]" };
+  char        json[512];
+
+  for (int ix = 0; ix < 5; ix++)
+  {
+    if (ix == 0)
+      snprintf(json, sizeof(json), "%s", defs);
+    else
+      snprintf(json, sizeof(json), fmtV[ix], defs, core);
+
+    CorLdContext* contextP = testContext(json);
+
+    COR_CHECK_STR(testExpand(contextP, "a"), CORE "Property");
+    COR_CHECK_STR(testExpand(contextP, "b"), CORE "speed");
+    COR_CHECK_STR(testExpand(contextP, "c"), CORE "hasValue");
+    COR_CHECK_STR(testExpand(contextP, "d"), "https://purl.org/geojson/vocab#Point");
+    COR_CHECK_STR(testExpand(contextP, "e"), "status:x");                // "status" is a core term, but no prefix
+  }
+}
+
+
 COR_TEST(nullInAnArrayClears)
 {
   testInit();

@@ -140,6 +140,9 @@ typedef struct ActiveContext
 //
 // activeLookup - a term of the contexts already processed, NULL if none of them defines it
 //
+// NULL for a term of the core context too, when that is one of them: the ids of the core context are its short names
+// (coreContextRewriteToShort), not IRIs. The caller asks the pristine one, and corLdCorePrefixes.
+//
 static CorLdItem* activeLookup(ActiveContext* activeP, const char* name)
 {
   CorLdItem* itemP = NULL;
@@ -149,6 +152,9 @@ static CorLdItem* activeLookup(ActiveContext* activeP, const char* name)
     itemP   = contextItemLookup(activeP->contextP, name);
     activeP = activeP->outerP;
   }
+
+  if ((itemP != NULL) && ((itemP->flags & KJF_CORE_TERM) != 0))
+    return NULL;
 
   return itemP;
 }

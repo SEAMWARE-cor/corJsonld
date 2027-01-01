@@ -25,6 +25,26 @@
 
 // -----------------------------------------------------------------------------
 //
+// coreNamespace - is an IRI in one of the namespaces the terms of the core context are in
+//
+static bool coreNamespace(const char* iri)
+{
+  if (strncmp(iri, "https://uri.etsi.org/ngsi-ld/", sizeof("https://uri.etsi.org/ngsi-ld/") - 1) == 0)
+    return true;
+  if (strncmp(iri, "https://purl.org/geojson/vocab#", sizeof("https://purl.org/geojson/vocab#") - 1) == 0)
+    return true;
+  if (strncmp(iri, "http://purl.org/dc/terms/", sizeof("http://purl.org/dc/terms/") - 1) == 0)
+    return true;
+  if (strncmp(iri, "http://www.w3.org/1999/02/22-rdf-syntax-ns#", sizeof("http://www.w3.org/1999/02/22-rdf-syntax-ns#") - 1) == 0)
+    return true;
+
+  return strncmp(iri, "https://w3id.org/security/", sizeof("https://w3id.org/security/") - 1) == 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // expandObject - recursively expand all names inside an object
 //
 // -----------------------------------------------------------------------------
@@ -372,6 +392,14 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
 
     if (expanded != NULL && expanded[0] != '@')
     {
+      //
+      // A name the user's @context (or a prefix) gives an IRI of the core: the parser stamped the node "not a core term" by
+      // the name it had, and the one it gets now is a core term's. 0: to be looked up again.
+      //
+      if ((stampedP == NULL) && ((termItemP != NULL) || (coreContext == true)) && ((termItemP == NULL) || (termItemP->termId == 0)) &&
+          (coreNamespace(expanded) == true))
+        childP->termId = 0;
+
       childP->name = expanded;
 
       //

@@ -372,6 +372,14 @@ static void expandObject(CorNode* objectP, CorLdContext* contextP, CorAlloc* kaP
 
     if (expanded != NULL && expanded[0] != '@')
     {
+      //
+      // A name the user's @context (or a prefix) gives an IRI of the core: the parser stamped the node "not a core term" by
+      // the name it had, and the one it gets now is a core term's. 0: to be looked up again.
+      //
+      if ((stampedP == NULL) && ((termItemP != NULL) || (coreContext == true)) && ((termItemP == NULL) || (termItemP->termId == 0)) &&
+          (strncmp(expanded, "https://uri.etsi.org/ngsi-ld/", sizeof("https://uri.etsi.org/ngsi-ld/") - 1) == 0))
+        childP->termId = 0;
+
       childP->name = expanded;
 
       //

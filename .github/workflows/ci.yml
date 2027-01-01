@@ -1,6 +1,6 @@
 #
 # CI - corJsonld built and its unit tests run: x86-64 and ARM (gcc), debug and release, under the sanitizers and
-# valgrind, with the coverage in the run's summary; and on macOS (clang). What it links
+# valgrind, with the coverage in the run's summary once a week and when started by hand; and on macOS (clang). What it links
 # (corBase, corLog, corAlloc, corTree, corJson, corHash) is main's.
 #
 name: CI
@@ -9,6 +9,8 @@ on:
   pull_request:
   push:
     branches: [ main ]
+  schedule:
+    - cron: '21 4 * * 0'              # once a week, with the coverage
   workflow_dispatch:
 
 permissions:
@@ -56,6 +58,7 @@ jobs:
         run: make -j4 test-valgrind
 
       - name: Coverage
+        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           make -s -j4 coverage > coverage.txt
           { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
